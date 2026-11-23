@@ -1,10 +1,11 @@
 import math
 from datetime import datetime, timedelta, timezone
-from typing import List
+from typing import List, Optional
 import uuid
+import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -35,8 +36,25 @@ from app.schemas import (
     VehicleOut,
     SubscriptionCheckoutRequest,
     SubscriptionCheckoutResponse,
-    SubscriptionPlanOut
+    SubscriptionPlanOut,
+    VehicleLookupOut,
 )
+
+
+CYRILLIC_TO_LATIN_PLATE = str.maketrans({
+    "А": "A",
+    "В": "B",
+    "Е": "E",
+    "І": "I",
+    "К": "K",
+    "М": "M",
+    "Н": "H",
+    "О": "O",
+    "Р": "P",
+    "С": "C",
+    "Т": "T",
+    "Х": "X",
+})
 
 
 router = APIRouter(prefix="/api/parking", tags=["Driver Parking Operations"])
@@ -120,25 +138,141 @@ async def get_my_vehicles(
     ).all()
 
 
+def normalize_plate_number(raw_plate: str) -> str:
+    cleaned = "".join(raw_plate.strip().upper().split())
+    return cleaned.translate(CYRILLIC_TO_LATIN_PLATE)
+
+
+def detect_vehicle_type(raw_data: dict, model_name: str) -> str:
+    fuel = str(raw_data.get("fuelType") or raw_data.get("fuel") or "").lower()
+    if "electro" in fuel or "електр" in fuel or "ev" in fuel:
+        return "electric"
+
+    category = str(raw_data.get("vehicleType") or raw_data.get("category") or "").upper()
+    model_lower = model_name.lower()
+    suv_keywords = ("rav4", "tucson", "sportage", "x5", "x3", "q5", "q7", "tiguan", "touareg", "kodiaq", "karoq", "duster", "cr-v", "cx-5", "prado", "cayenne")
+    if category in {"B2", "SUV"} or any(kw in model_lower for kw in suv_keywords):
+        return "suv"
+
+    return "sedan"
+
+
+async def fetch_vehicle_from_polis_ua(plate_number: str) -> VehicleLookupOut:
+    """Отримує марку, модель та тип автомобіля за державним номером із сервісу Polis.ua."""
+    plate = normalize_plate_number(plate_number)
+    endpoints = [
+        f"https://polis.ua/api/v1/transport/number/{plate}",
+        f"https://polis.ua/service/api/v1/transport/number/{plate}",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://polis.ua",
+        "Referer": "https://polis.ua/",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            for url in endpoints:
+                response = await client.get(url, headers=headers)
+                if response.status_code != 200:
+                    continue
+
+                payload = response.json()
+                item = payload[0] if isinstance(payload, list) and payload else payload
+                if not isinstance(item, dict):
+                    continue
+
+                raw_brand = item.get("brand") or item.get("make") or item.get("mark") or item.get("brandName")
+                if isinstance(raw_brand, dict):
+                    raw_brand = raw_brand.get("name") or raw_brand.get("title")
+
+                raw_model = item.get("model") or item.get("modelName")
+                if isinstance(raw_model, dict):
+                    raw_model = raw_model.get("name") or raw_model.get("title")
+
+                if raw_brand and raw_model:
+                    brand_str = str(raw_brand).strip().title()
+                    model_str = str(raw_model).strip().title()
+                    year_val = item.get("year") or item.get("prodYear")
+                    v_type = detect_vehicle_type(item, model_str)
+
+                    return VehicleLookupOut(
+                        found=True,
+                        plate_number=plate,
+                        brand=brand_str,
+                        model=model_str,
+                        type=v_type,
+                        year=int(year_val) if str(year_val).isdigit() else None,
+                    )
+    except Exception:
+        return VehicleLookupOut(
+            found=False,
+            plate_number=plate,
+            message="Сервіс Polis.ua тимчасово недоступний. Введіть марку та модель вручну.",
+        )
+
+    return VehicleLookupOut(
+        found=False,
+        plate_number=plate,
+        message="Автомобіль із таким номером не знайдено в базі Polis.ua. Вкажіть марку та модель вручну.",
+    )
+
+
+@router.get("/vehicles/lookup/{plate_number}", response_model=VehicleLookupOut)
+async def lookup_vehicle_by_plate(
+    plate_number: str,
+    _: User = Depends(get_current_user),
+):
+    """Пошук характеристик автомобіля на Polis.ua за державним номером."""
+    return await fetch_vehicle_from_polis_ua(plate_number)
+
+
 @router.post("/vehicles", response_model=VehicleOut, status_code=status.HTTP_201_CREATED)
 async def add_vehicle(
     data: VehicleCreate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    exists = await db.scalar(select(Vehicle).where(Vehicle.plate_number == data.plate_number))
-    if exists:
+    plate = normalize_plate_number(data.plate_number)
+    brand = (data.brand or "").strip()
+    model = (data.model or "").strip()
+    car_type = (data.type or "sedan").strip() or "sedan"
+
+    # Якщо користувач ввів лише номер — автоматично підтягуємо марку та модель із Polis.ua
+    if not brand or not model:
+        lookup = await fetch_vehicle_from_polis_ua(plate)
+        if not lookup.found or not lookup.brand or not lookup.model:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=lookup.message or "Не вдалося знайти авто на Polis.ua. Введіть марку та модель вручну.",
+            )
+        brand = lookup.brand
+        model = lookup.model
+        car_type = lookup.type
+
+    existing = await db.scalar(select(Vehicle).where(Vehicle.plate_number == plate))
+    if existing:
+        if existing.user_id is None:
+            existing.user_id = current_user.id
+            existing.type = car_type
+            existing.brand = brand
+            existing.model = model
+            await db.commit()
+            await db.refresh(existing)
+            return existing
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Автомобіль із таким номерним знаком уже зареєстрований",
+            detail="Автомобіль із таким номерним знаком уже зареєстровано",
         )
 
     vehicle = Vehicle(
         user_id=current_user.id,
-        plate_number=data.plate_number,
-        type=data.type,
-        brand=data.brand,
-        model=data.model,
+        plate_number=plate,
+        type=car_type,
+        brand=brand,
+        model=model,
     )
     db.add(vehicle)
     await db.commit()
@@ -157,6 +291,41 @@ async def delete_vehicle(
     )
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Автомобіль не знайдено")
+
+    # 1. Забороняємо видалення, якщо авто зараз на території паркінгу
+    active_session = await db.scalar(
+        select(ParkingSession).where(
+            and_(ParkingSession.vehicle_id == vehicle.id, ParkingSession.exit_time.is_(None))
+        )
+    )
+    if active_session:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Неможливо видалити автомобіль, доки він перебуває на паркінгу",
+        )
+
+    # 2. Звільняємо місця, якщо на це авто були активні бронювання
+    active_reservations = (
+        await db.scalars(
+            select(Reservation).where(
+                and_(Reservation.vehicle_id == vehicle.id, Reservation.status == "active")
+            )
+        )
+    ).all()
+
+    if active_reservations:
+        for res in active_reservations:
+            slot = await db.get(ParkingSlot, res.parking_slot_id)
+            if slot and slot.status == SlotStatus.RESERVED:
+                slot.status = SlotStatus.AVAILABLE
+        await invalidate_slots_cache()
+
+    # 3. Відв'язуємо завершені історичні сесії та видаляємо автомобіль
+    await db.execute(
+        update(ParkingSession)
+        .where(ParkingSession.vehicle_id == vehicle.id)
+        .values(vehicle_id=None)
+    )
     await db.delete(vehicle)
     await db.commit()
 
@@ -175,11 +344,10 @@ async def list_available_subscriptions(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/subscribed", response_model=List[SubscriptionOut])
-async def get_my_subscribed_plans(
+async def get_my_subscriptions(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Повертає оформлені абонементи поточного водія."""
     subs = (
         await db.scalars(
             select(Subscription)
@@ -193,7 +361,7 @@ async def get_my_subscribed_plans(
         SubscriptionOut(
             id=s.id,
             plan_id=s.plan_id,
-            plan_name=s.plan.name,
+            plan_name=s.plan.name if s.plan else "Абонемент",
             valid_until=s.valid_until,
         )
         for s in subs
@@ -253,21 +421,42 @@ async def initiate_subscription_payment(
 
 async def activate_subscription_after_payment(
     db: AsyncSession, user_id: int, plan_id: int
-) -> Subscription:
-    """Внутрішня функція: викликається після підтвердження оплати від платіжного шлюзу."""
+) -> Optional[Subscription]:
     plan = await db.get(SubscriptionPlan, plan_id)
     if not plan:
-        raise ValueError(f"План підписки з ID {plan_id} не знайдено")
+        return None
 
-    sub = Subscription(
+    now = datetime.now(timezone.utc)
+
+    # Перевіряємо, чи є у користувача чинний абонемент із найпізнішою датою завершення
+    latest_sub = await db.scalar(
+        select(Subscription)
+        .where(
+            and_(
+                Subscription.user_id == user_id,
+                Subscription.valid_until > now,
+            )
+        )
+        .order_by(Subscription.valid_until.desc())
+        .limit(1)
+    )
+
+    if latest_sub:
+        base_date = latest_sub.valid_until
+        if base_date.tzinfo is None:
+            base_date = base_date.replace(tzinfo=timezone.utc)
+    else:
+        base_date = now
+
+    new_sub = Subscription(
         user_id=user_id,
         plan_id=plan.id,
-        valid_until=datetime.now(timezone.utc) + timedelta(days=plan.days),
+        valid_until=base_date + timedelta(days=plan.days),
     )
-    db.add(sub)
+    db.add(new_sub)
     await db.commit()
-    await db.refresh(sub)
-    return sub
+    await db.refresh(new_sub)
+    return new_sub
 
 
 # --- Бронювання місць ---
@@ -440,23 +629,24 @@ async def get_my_sessions(
         duration_sec = max((end_ref - s.entry_time).total_seconds(), 60)
         duration_min = int(duration_sec // 60)
         billable_hours = max(1, round(duration_sec / 3600)) # TODO: Maybe fix. Before was math.ceil, not round
-        amount = (
-            s.payment.amount
-            if (s.payment and s.payment.status == PaymentStatus.COMPLETED)
-            else round(billable_hours * s.tariff.price_per_hour, 2)
-        )
+        hourly_rate = s.tariff.price_per_hour if s.tariff else 40.0
         is_paid = bool(s.payment and s.payment.status == PaymentStatus.COMPLETED)
+        calculated_amount = (
+            float(s.payment.amount)
+            if is_paid
+            else round(billable_hours * hourly_rate, 2)
+        )
 
         result.append(
             SessionOut(
                 id=s.id,
                 plate_number=s.vehicle.plate_number,
                 slot_label=f"{s.parking_slot.zone}{s.parking_slot.number}",
-                tariff_name=s.tariff.name,
+                tariff_name=s.tariff.name if s.tariff else "Архівний тариф",
                 entry_time=s.entry_time,
                 exit_time=s.exit_time,
                 duration_minutes=duration_min,
-                calculated_amount=amount,
+                calculated_amount=calculated_amount,
                 is_paid=is_paid,
             )
         )

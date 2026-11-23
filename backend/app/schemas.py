@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Optional, List
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
@@ -46,10 +46,10 @@ class UserOut(BaseModel):
 
 # --- Транспортні засоби ---
 class VehicleCreate(BaseModel):
-    plate_number: str = Field(..., min_length=4, max_length=15)
-    type: str = Field(..., max_length=50)
-    brand: str = Field(..., max_length=100)
-    model: str = Field(..., max_length=100)
+    plate_number: str = Field(..., min_length=3, max_length=20)
+    type: Optional[str] = "sedan"
+    brand: Optional[str] = None
+    model: Optional[str] = None
 
     @field_validator("plate_number")
     @classmethod
@@ -66,6 +66,16 @@ class VehicleOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class VehicleLookupOut(BaseModel):
+    found: bool
+    plate_number: str
+    brand: Optional[str] = None
+    model: Optional[str] = None
+    type: str = "sedan"
+    year: Optional[int] = None
+    message: Optional[str] = None
 
 
 # --- Абонементи ---
@@ -171,6 +181,11 @@ class GateQrRequest(BaseModel):
     vehicle_id: Optional[int] = Field(None, description="ID авто водія (якщо у нього кілька авто)")
 
 
+class ExitTerminalPayRequest(BaseModel):
+    session_id: int
+    method: str = Field(default="exit_terminal_nfc", description="Спосіб оплати на стійці виїзду")
+
+
 class SessionOut(BaseModel):
     id: int
     plate_number: str
@@ -180,6 +195,21 @@ class SessionOut(BaseModel):
     exit_time: Optional[datetime]
     duration_minutes: int
     calculated_amount: float
+    is_paid: bool
+
+
+class ActiveSessionAdminOut(BaseModel):
+    id: int
+    plate_number: str
+    vehicle_info: str
+    driver_name: str
+    is_guest: bool
+    slot_label: str
+    floor: int
+    tariff_name: str
+    entry_time: datetime
+    duration_minutes: int
+    current_amount: float
     is_paid: bool
 
 
@@ -213,3 +243,35 @@ class PaymentStatusOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# --- Адміністрування та моніторинг ---
+class DeviceEventOut(BaseModel):
+    timestamp: str
+    device: str
+    event_type: str
+    message: str
+    is_error: bool
+
+
+class AdminStatsOut(BaseModel):
+    total_slots: int
+    occupied_or_reserved: int
+    occupancy_percent: float
+    daily_revenue: float
+    active_sessions: int
+    recent_errors_count: int
+    device_events: List[DeviceEventOut]
+
+
+class ActiveReservationAdminOut(BaseModel):
+    id: int
+    plate_number: str
+    vehicle_info: str
+    driver_name: str
+    slot_label: str
+    floor: int
+    tariff_name: str
+    start_time: datetime
+    end_time: datetime
+    status: str

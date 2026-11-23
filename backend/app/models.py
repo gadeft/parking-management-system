@@ -55,13 +55,15 @@ class Vehicle(Base):
     __tablename__ = "vehicle"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("user.id", ondelete="CASCADE"), nullable=True
+    )
     plate_number: Mapped[str] = mapped_column(String(20), unique=True, index=True, nullable=False)
     type: Mapped[str] = mapped_column(String(50), nullable=False)
     brand: Mapped[str] = mapped_column(String(100), nullable=False)
     model: Mapped[str] = mapped_column(String(100), nullable=False)
 
-    owner: Mapped["User"] = relationship(back_populates="vehicles")
+    owner: Mapped[Optional["User"]] = relationship(back_populates="vehicles")
     sessions: Mapped[List["ParkingSession"]] = relationship(back_populates="vehicle")
     reservations: Mapped[List["Reservation"]] = relationship(
         back_populates="vehicle", cascade="all, delete-orphan"
@@ -177,9 +179,13 @@ class ParkingSession(Base):
     __tablename__ = "parking_session"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    vehicle_id: Mapped[int] = mapped_column(ForeignKey("vehicle.id"), nullable=False)
+    vehicle_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("vehicle.id", ondelete="SET NULL"), nullable=True
+    )
     parking_slot_id: Mapped[int] = mapped_column(ForeignKey("parking_slot.id"), nullable=False)
-    tariff_id: Mapped[int] = mapped_column(ForeignKey("tariff.id"), nullable=False)
+    tariff_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("tariff.id", ondelete="SET NULL"), nullable=True
+    )
     payment_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("payment.id"), nullable=True
     )
@@ -188,7 +194,7 @@ class ParkingSession(Base):
     )
     exit_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    vehicle: Mapped["Vehicle"] = relationship(back_populates="sessions")
+    vehicle: Mapped[Optional["Vehicle"]] = relationship(back_populates="sessions")
     parking_slot: Mapped["ParkingSlot"] = relationship(back_populates="sessions")
-    tariff: Mapped["Tariff"] = relationship(back_populates="sessions")
+    tariff: Mapped[Optional["Tariff"]] = relationship(back_populates="sessions")
     payment: Mapped[Optional["Payment"]] = relationship(back_populates="session")

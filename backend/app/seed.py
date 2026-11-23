@@ -116,7 +116,7 @@ async def seed_database() -> None:
         slots = []
         zones_config = [("A", 1), ("B", 1), ("C", 2)]
         for zone_name, floor_num in zones_config:
-            for num in range(1, 5):
+            for num in range(1, 51):
                 status = SlotStatus.AVAILABLE
                 # Зробимо місце B2 на техобслуговуванні для наочності на карті
                 if zone_name == "B" and num == 2:

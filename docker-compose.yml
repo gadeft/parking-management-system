@@ -47,6 +47,11 @@ services:
       redis:
         condition: service_started
 
+  frontend:
+    build: ./frontend
+    container_name: parking_frontend
+    restart: unless-stopped
+
   nginx:
     image: nginx:alpine
     container_name: parking_nginx
@@ -58,6 +63,7 @@ services:
     depends_on:
       - backend-1
       - backend-2
+      - frontend
 
 volumes:
   postgres_data:
