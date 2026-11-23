@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   DollarSign,
+  Download,
   MoreVertical,
   Pencil,
   Plus,
@@ -21,6 +22,8 @@ import {
   ActiveSessionAdminItem,
   AdminStats,
   apiRequest,
+  DeviceEvent,
+  downloadApiFile,
   Slot,
   Tariff,
 } from '../api';
@@ -38,12 +41,23 @@ interface ContextMenuState {
   left: number;
 }
 
-export const AdminView: React.FC = () => {
+interface AdminViewProps {
+  selectedLotId: number | null;
+  onLotsChanged?: () => void;
+}
+
+export const AdminView: React.FC<AdminViewProps> = ({ selectedLotId, onLotsChanged }) => {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [tariffs, setTariffs] = useState<Tariff[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSessionAdminItem[]>([]);
   const [activeReservations, setActiveReservations] = useState<ActiveReservationAdminItem[]>([]);
+
+  // Журнал подій та його фільтри
+  const [logs, setLogs] = useState<DeviceEvent[]>([]);
+  const [onlyErrorLogs, setOnlyErrorLogs] = useState(false);
+  const [allLotsLogs, setAllLotsLogs] = useState(false);
+  const [exportingLogs, setExportingLogs] = useState(false);
 
   // Додавання нового тарифу
   const [newTariffName, setNewTariffName] = useState('');
@@ -60,31 +74,44 @@ export const AdminView: React.FC = () => {
 
   const [message, setMessage] = useState<string | null>(null);
 
-  const loadAdminData = async () => {
+  const loadAdminData = useCallback(async () => {
     try {
-      const [statsData, slotsData, tariffsData, sessionsData, reservationsData] =
+      const lotQuery = selectedLotId !== null ? `?parking_lot_id=${selectedLotId}` : '';
+
+      const logParams = new URLSearchParams({ limit: '100' });
+      if (!allLotsLogs && selectedLotId !== null) {
+        logParams.set('parking_lot_id', String(selectedLotId));
+      }
+      if (onlyErrorLogs) {
+        logParams.set('only_errors', 'true');
+      }
+
+      const [statsData, slotsData, tariffsData, sessionsData, reservationsData, logsData] =
         await Promise.all([
-          apiRequest<AdminStats>('/api/admin/stats'),
-          apiRequest<Slot[]>('/api/parking/slots'),
+          apiRequest<AdminStats>(`/api/admin/stats${lotQuery}`),
+          apiRequest<Slot[]>(`/api/parking/slots${lotQuery}`),
           apiRequest<Tariff[]>('/api/parking/tariffs'),
-          apiRequest<ActiveSessionAdminItem[]>('/api/admin/sessions/active'),
-          apiRequest<ActiveReservationAdminItem[]>('/api/admin/reservations/active'),
+          apiRequest<ActiveSessionAdminItem[]>(`/api/admin/sessions/active${lotQuery}`),
+          apiRequest<ActiveReservationAdminItem[]>(`/api/admin/reservations/active${lotQuery}`),
+          apiRequest<DeviceEvent[]>(`/api/admin/logs?${logParams.toString()}`),
         ]);
       setStats(statsData);
       setSlots(slotsData);
       setTariffs(tariffsData);
       setActiveSessions(sessionsData);
       setActiveReservations(reservationsData);
+      setLogs(logsData);
     } catch (err: any) {
       setMessage(err.message);
     }
-  };
+  }, [selectedLotId, allLotsLogs, onlyErrorLogs]);
 
   useEffect(() => {
+    setContextMenu(null);
     loadAdminData();
     const timer = setInterval(loadAdminData, 10000);
     return () => clearInterval(timer);
-  }, []);
+  }, [loadAdminData]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -141,6 +168,7 @@ export const AdminView: React.FC = () => {
         SLOT_STATUS_OPTIONS.find((opt) => opt.value === nextStatus)?.label || nextStatus;
       setMessage(`Статус місця ${slot.label} змінено на «${statusLabel}»`);
       await loadAdminData();
+      onLotsChanged?.();
     } catch (err: any) {
       setMessage(err.message);
     }
@@ -221,13 +249,37 @@ export const AdminView: React.FC = () => {
 
   const handleSimulateFault = async () => {
     try {
-      await apiRequest('/api/admin/devices/simulate-fault?device_name=ANPR-Entry-01', {
+      const params = new URLSearchParams({ device_name: 'ANPR-Entry-01' });
+      if (selectedLotId !== null) {
+        params.set('parking_lot_id', String(selectedLotId));
+      }
+      await apiRequest(`/api/admin/devices/simulate-fault?${params.toString()}`, {
         method: 'POST',
       });
       setMessage('Зафіксовано тестовий збій обладнання в журналі подій');
       await loadAdminData();
     } catch (err: any) {
       setMessage(err.message);
+    }
+  };
+
+  const handleExportLogs = async () => {
+    setExportingLogs(true);
+    try {
+      const params = new URLSearchParams();
+      if (!allLotsLogs && selectedLotId !== null) {
+        params.set('parking_lot_id', String(selectedLotId));
+      }
+      if (onlyErrorLogs) {
+        params.set('only_errors', 'true');
+      }
+      const query = params.toString() ? `?${params.toString()}` : '';
+      const dateTag = new Date().toISOString().slice(0, 10);
+      await downloadApiFile(`/api/admin/logs/export${query}`, `parking_logs_${dateTag}.csv`);
+    } catch (err: any) {
+      setMessage(err.message);
+    } finally {
+      setExportingLogs(false);
     }
   };
 
@@ -337,11 +389,14 @@ export const AdminView: React.FC = () => {
               {activeSessions.length})
             </h2>
             <p className="text-xs text-slate-500">
-              Транспортні засоби, що перебувають на території паркінгу в реальному часі
+              Транспортні засоби, що перебувають на території обраного паркінгу в реальному часі
             </p>
           </div>
           <button
-            onClick={loadAdminData}
+            onClick={() => {
+              loadAdminData();
+              onLotsChanged?.();
+            }}
             title="Оновити список сесій"
             className="p-2 border rounded-xl hover:bg-slate-50"
           >
@@ -350,7 +405,7 @@ export const AdminView: React.FC = () => {
         </div>
 
         {activeSessions.length === 0 ? (
-          <p className="text-sm text-slate-500 py-3">Наразі на паркінгу немає активних сесій.</p>
+          <p className="text-sm text-slate-500 py-3">Наразі на обраному паркінгу немає активних сесій.</p>
         ) : (
           <div className="max-h-[320px] overflow-y-auto overflow-x-auto pr-1">
             <table className="w-full text-left border-collapse text-sm">
@@ -411,7 +466,7 @@ export const AdminView: React.FC = () => {
         )}
       </div>
 
-      {/* Активні бронювання (без QR-кодів) */}
+      {/* Активні бронювання */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
         <div className="flex items-center justify-between mb-3">
           <div>
@@ -420,11 +475,14 @@ export const AdminView: React.FC = () => {
               {activeReservations.length})
             </h2>
             <p className="text-xs text-slate-500">
-              Зарезервовані водіями паркувальні місця, очікувані до заїзду
+              Зарезервовані водіями паркувальні місця на обраному паркінгу, очікувані до заїзду
             </p>
           </div>
           <button
-            onClick={loadAdminData}
+            onClick={() => {
+              loadAdminData();
+              onLotsChanged?.();
+            }}
             title="Оновити список бронювань"
             className="p-2 border rounded-xl hover:bg-slate-50"
           >
@@ -492,7 +550,10 @@ export const AdminView: React.FC = () => {
               </p>
             </div>
             <button
-              onClick={loadAdminData}
+              onClick={() => {
+                loadAdminData();
+                onLotsChanged?.();
+              }}
               title="Оновити"
               className="p-2 border rounded-xl hover:bg-slate-50"
             >
@@ -545,9 +606,9 @@ export const AdminView: React.FC = () => {
           </div>
         </div>
 
-        {/* Керування, редагування та видалення тарифів */}
+        {/* Спільна тарифна сітка */}
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-          <h2 className="text-lg font-bold text-slate-900 mb-3">Тарифна сітка</h2>
+          <h2 className="text-lg font-bold text-slate-900 mb-3">Тарифна сітка (спільна)</h2>
           <div className="max-h-[290px] overflow-y-auto pr-1 space-y-2 mb-4">
             {tariffs.map((t) => {
               const isEditing = editingTariffId === t.id;
@@ -650,38 +711,88 @@ export const AdminView: React.FC = () => {
         </div>
       </div>
 
-      {/* Журнал подій обладнання */}
+      {/* Постійний журнал подій системи, бронювань, оплат та КПП */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <Wrench className="w-5 h-5 text-slate-700" /> Журнал подій КПП та сенсорів
-          </h2>
-          <button
-            onClick={handleSimulateFault}
-            className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-semibold rounded-xl"
-          >
-            Імітувати збій камери ANPR
-          </button>
-        </div>
-        <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-          {stats?.device_events.map((ev, idx) => (
-            <div
-              key={idx}
-              className={`p-3 rounded-xl border text-xs flex flex-wrap justify-between gap-2 ${
-                ev.is_error
-                  ? 'bg-red-50 border-red-200 text-red-800'
-                  : 'bg-slate-50 border-slate-200 text-slate-700'
-              }`}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <Wrench className="w-5 h-5 text-slate-700" /> Журнал подій системи та КПП ({logs.length})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Зберігається у БД та файлі <code className="font-mono">logs/parking_events.log</code>: бронювання, оплати, сесії, КПП
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded-xl cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allLotsLogs}
+                onChange={(e) => setAllLotsLogs(e.target.checked)}
+                className="rounded"
+              />
+              Уся мережа
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded-xl cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyErrorLogs}
+                onChange={(e) => setOnlyErrorLogs(e.target.checked)}
+                className="rounded"
+              />
+              Лише помилки
+            </label>
+
+            <button
+              onClick={handleExportLogs}
+              disabled={exportingLogs}
+              className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 disabled:opacity-50"
             >
-              <div>
-                <span className="font-bold mr-2">[{ev.device}]</span>
-                <span>{ev.message}</span>
+              <Download className="w-3.5 h-3.5" />
+              {exportingLogs ? 'Експорт...' : 'Експорт у CSV'}
+            </button>
+
+            <button
+              onClick={handleSimulateFault}
+              className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-semibold rounded-xl"
+            >
+              Імітувати збій ANPR
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+          {logs.length === 0 ? (
+            <p className="text-sm text-slate-500 py-3">За обраними фільтрами подій не знайдено.</p>
+          ) : (
+            logs.map((ev, idx) => (
+              <div
+                key={ev.id ?? idx}
+                className={`p-3 rounded-xl border text-xs flex flex-wrap justify-between items-start gap-2 ${
+                  ev.is_error
+                    ? 'bg-red-50 border-red-200 text-red-800'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <div className="space-y-0.5">
+                  <div>
+                    <span className="font-bold mr-2">[{ev.device}]</span>
+                    <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white/70 border border-black/10 mr-2">
+                      {ev.event_type}
+                    </span>
+                    <span>{ev.message}</span>
+                  </div>
+                  {ev.parking_lot_address && (
+                    <div className="text-[11px] opacity-75">Паркінг: {ev.parking_lot_address}</div>
+                  )}
+                </div>
+                <span className="text-slate-400 font-mono shrink-0">
+                  {new Date(ev.timestamp).toLocaleString('uk-UA')}
+                </span>
               </div>
-              <span className="text-slate-400 font-mono">
-                {new Date(ev.timestamp).toLocaleTimeString('uk-UA')}
-              </span>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
 

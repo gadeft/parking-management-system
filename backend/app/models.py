@@ -100,7 +100,7 @@ class ParkingLot(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     address: Mapped[str] = mapped_column(String(255), nullable=False)
-    zones: Mapped[str] = mapped_column(String(100), nullable=False)  # Наприклад: "A,B,C"
+    zones: Mapped[str] = mapped_column(String(100), nullable=False)
     floors: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
     slots: Mapped[List["ParkingSlot"]] = relationship(
@@ -150,7 +150,7 @@ class Reservation(Base):
     tariff_id: Mapped[Optional[int]] = mapped_column(ForeignKey("tariff.id"), nullable=True)
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active | completed | cancelled | expired
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
 
     owner: Mapped["User"] = relationship(back_populates="reservations")
     vehicle: Mapped["Vehicle"] = relationship(back_populates="reservations")
@@ -163,7 +163,7 @@ class Payment(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
-    method: Mapped[str] = mapped_column(String(50), nullable=False)  # liqpay, monobank, subscription
+    method: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[int] = mapped_column(
         Integer, default=PaymentStatus.PENDING, nullable=False
     )
@@ -198,3 +198,24 @@ class ParkingSession(Base):
     parking_slot: Mapped["ParkingSlot"] = relationship(back_populates="sessions")
     tariff: Mapped[Optional["Tariff"]] = relationship(back_populates="sessions")
     payment: Mapped[Optional["Payment"]] = relationship(back_populates="session")
+
+
+class EventLog(Base):
+    __tablename__ = "event_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    parking_lot_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("parking_lot.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    device: Mapped[str] = mapped_column(String(100), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    message: Mapped[str] = mapped_column(String(500), nullable=False)
+    is_error: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+    parking_lot: Mapped[Optional["ParkingLot"]] = relationship()

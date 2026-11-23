@@ -4,15 +4,16 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.redis_client import invalidate_slots_cache, log_device_event
+from app.core.logger import log_event
+from app.core.redis_client import invalidate_slots_cache
 from app.core.security import require_admin
 from app.database import get_db
 from app.models import (
+    ParkingLot,
     ParkingSession,
     ParkingSlot,
     Payment,
@@ -58,7 +59,23 @@ async def simulate_vehicle_entry(
     plate = data.plate_number
     now = datetime.now(timezone.utc)
 
-    await log_device_event("ANPR-Entry-01", "PLATE_SCANNED", f"Розпізнано номерний знак на в'їзді: {plate}")
+    target_lot: Optional[ParkingLot] = None
+    if data.parking_lot_id is not None:
+        target_lot = await db.get(ParkingLot, data.parking_lot_id)
+        if not target_lot:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Обраний паркінг не знайдено",
+            )
+
+    lot_id = target_lot.id if target_lot else None
+    lot_tag = f" [Паркінг #{lot_id}]" if lot_id else ""
+    await log_event(
+        "ANPR-Entry-01",
+        "PLATE_SCANNED",
+        f"Розпізнано номерний знак на в'їзді{lot_tag}: {plate}",
+        parking_lot_id=lot_id,
+    )
 
     vehicle = await db.scalar(select(Vehicle).where(Vehicle.plate_number == plate))
     is_guest = False
@@ -74,10 +91,11 @@ async def simulate_vehicle_entry(
         db.add(vehicle)
         await db.flush()
         is_guest = True
-        await log_device_event(
+        await log_event(
             "Gate-Entry-01",
             "GUEST_VEHICLE_CREATED",
-            f"Зафіксовано гостьовий в'їзд для незареєстрованого авто {plate}",
+            f"Зафіксовано гостьовий в'їзд{lot_tag} для незареєстрованого авто {plate}",
+            parking_lot_id=lot_id,
         )
 
     active_session = await db.scalar(
@@ -86,6 +104,14 @@ async def simulate_vehicle_entry(
         )
     )
     if active_session:
+        await log_event(
+            "Gate-Entry-01",
+            "DUPLICATE_ENTRY_BLOCKED",
+            f"Повторний в'їзд відхилено{lot_tag}: авто {plate} уже має активну сесію #{active_session.id}",
+            is_error=True,
+            parking_lot_id=lot_id,
+            user_id=vehicle.user_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Автомобіль {plate} уже має активну паркувальну сесію",
@@ -93,37 +119,49 @@ async def simulate_vehicle_entry(
 
     reservation = None
     if vehicle.user_id is not None:
-        reservation = await db.scalar(
-            select(Reservation)
-            .where(
-                and_(
-                    Reservation.vehicle_id == vehicle.id,
-                    Reservation.status == "active",
-                    Reservation.end_time >= now,
-                )
+        res_stmt = select(Reservation).where(
+            and_(
+                Reservation.vehicle_id == vehicle.id,
+                Reservation.status == "active",
+                Reservation.end_time >= now,
             )
-            .order_by(Reservation.start_time.asc())
-            .limit(1)
+        )
+        if data.parking_lot_id is not None:
+            res_stmt = res_stmt.join(
+                ParkingSlot, Reservation.parking_slot_id == ParkingSlot.id
+            ).where(ParkingSlot.parking_lot_id == data.parking_lot_id)
+
+        reservation = await db.scalar(
+            res_stmt.order_by(Reservation.start_time.asc()).limit(1)
         )
 
     if reservation:
         assigned_slot = await db.get(ParkingSlot, reservation.parking_slot_id)
         reservation.status = "completed"
     else:
+        slot_conditions = [ParkingSlot.status == SlotStatus.AVAILABLE]
+        if data.parking_lot_id is not None:
+            slot_conditions.append(ParkingSlot.parking_lot_id == data.parking_lot_id)
+
         assigned_slot = await db.scalar(
             select(ParkingSlot)
-            .where(ParkingSlot.status == SlotStatus.AVAILABLE)
+            .where(and_(*slot_conditions))
             .order_by(ParkingSlot.floor, ParkingSlot.zone, ParkingSlot.number)
             .limit(1)
         )
 
     if not assigned_slot:
-        await log_device_event(
-            "Gate-Entry-01", "NO_FREE_SLOTS", f"Відмова у в'їзді для {plate}: немає вільних місць", is_error=True
+        await log_event(
+            "Gate-Entry-01",
+            "NO_FREE_SLOTS",
+            f"Відмова у в'їзді{lot_tag} для {plate}: немає вільних місць",
+            is_error=True,
+            parking_lot_id=lot_id,
+            user_id=vehicle.user_id,
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Вільних місць на паркінгу немає",
+            detail="Вільних місць на обраному паркінгу немає",
         )
 
     tariff = await resolve_session_tariff(db, reservation)
@@ -133,7 +171,6 @@ async def simulate_vehicle_entry(
         else None
     )
 
-    # Якщо є активний абонемент — одразу позначаємо сесію як оплачену
     sub_payment = None
     if active_sub:
         sub_payment = Payment(
@@ -162,10 +199,12 @@ async def simulate_vehicle_entry(
         if active_sub
         else (" (гостьовий режим, оплата на виїзді)" if is_guest else "")
     )
-    await log_device_event(
+    await log_event(
         "Barrier-Entry-01",
         "BARRIER_OPENED",
-        f"Шлагбаум відкрито для {plate}{note}. Місце {slot_label}, тариф «{tariff.name}»",
+        f"Шлагбаум відкрито{lot_tag} для {plate}{note}. Місце {slot_label}, тариф «{tariff.name}»",
+        parking_lot_id=assigned_slot.parking_lot_id,
+        user_id=vehicle.user_id,
     )
 
     return {
@@ -194,15 +233,51 @@ async def simulate_qr_entry(
 
     parts = data.qr_code_data.strip().split("-")
     if len(parts) < 3 or parts[0] != "PARK" or parts[1] != "RES" or not parts[2].isdigit():
-        await log_device_event("Gate-Entry-01", "INVALID_QR", "Зчитано некоректний QR-код", is_error=True)
+        await log_event(
+            "Gate-Entry-01",
+            "INVALID_QR",
+            "Зчитано некоректний QR-код",
+            is_error=True,
+            parking_lot_id=data.parking_lot_id,
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Невірний формат QR-коду")
 
     reservation_id = int(parts[2])
     reservation = await db.get(Reservation, reservation_id)
     if not reservation or reservation.status != "active" or reservation.end_time < now:
+        await log_event(
+            "Gate-Entry-01",
+            "EXPIRED_OR_INVALID_QR_RESERVATION",
+            f"Спроба заїзду за неактивним або простроченим QR-кодом #{reservation_id}",
+            is_error=True,
+            parking_lot_id=data.parking_lot_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Активне бронювання за цим QR-кодом не знайдено або термін його дії вичерпано",
+        )
+
+    assigned_slot = await db.get(ParkingSlot, reservation.parking_slot_id)
+    if not assigned_slot:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Паркувальне місце для цього бронювання не знайдено",
+        )
+
+    if data.parking_lot_id is not None and assigned_slot.parking_lot_id != data.parking_lot_id:
+        res_lot = await db.get(ParkingLot, assigned_slot.parking_lot_id)
+        lot_hint = f" ({res_lot.address})" if res_lot else ""
+        await log_event(
+            "Gate-Entry-01",
+            "QR_WRONG_PARKING_LOT",
+            f"Відмова за QR #{reservation.id}: бронювання оформлено на інший паркінг{lot_hint}",
+            is_error=True,
+            parking_lot_id=data.parking_lot_id,
+            user_id=reservation.user_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Це бронювання оформлено на інший паркінг{lot_hint}",
         )
 
     vehicle = await db.get(Vehicle, reservation.vehicle_id)
@@ -212,7 +287,6 @@ async def simulate_qr_entry(
             detail="Прив'язаний до бронювання автомобіль не знайдено",
         )
 
-    assigned_slot = await db.get(ParkingSlot, reservation.parking_slot_id)
     tariff = await resolve_session_tariff(db, reservation)
     active_sub = (
         await has_valid_subscription(db, reservation.user_id, now)
@@ -245,10 +319,12 @@ async def simulate_qr_entry(
 
     slot_label = f"{assigned_slot.zone}{assigned_slot.number}"
     sub_note = f" (покрито абонементом «{active_sub.plan.name}»)" if active_sub else ""
-    await log_device_event(
+    await log_event(
         "Gate-Entry-01",
         "QR_VERIFIED_BARRIER_OPENED",
         f"Підтверджено QR-код #{reservation.id}. Відкрито шлагбаум для {vehicle.plate_number} -> {slot_label}",
+        parking_lot_id=assigned_slot.parking_lot_id,
+        user_id=reservation.user_id,
     )
 
     return {
@@ -273,15 +349,21 @@ async def simulate_vehicle_exit(
     plate = data.plate_number
     now = datetime.now(timezone.utc)
 
-    await log_device_event("ANPR-Exit-01", "PLATE_SCANNED", f"Розпізнано номерний знак на виїзді: {plate}")
+    await log_event(
+        "ANPR-Exit-01",
+        "PLATE_SCANNED",
+        f"Розпізнано номерний знак на виїзді: {plate}",
+        parking_lot_id=data.parking_lot_id,
+    )
 
     vehicle = await db.scalar(select(Vehicle).where(Vehicle.plate_number == plate))
     if not vehicle:
-        await log_device_event(
+        await log_event(
             "Barrier-Exit-01",
             "INCIDENT_UNKNOWN_VEHICLE_EXIT",
             f"Інцидент на виїзді: невідоме авто {plate}. Шлагбаум відкрито в аварійному режимі.",
             is_error=True,
+            parking_lot_id=data.parking_lot_id,
         )
         return {
             "action": "OPEN_EXIT_BARRIER",
@@ -294,18 +376,20 @@ async def simulate_vehicle_exit(
     session = await db.scalar(
         select(ParkingSession)
         .options(
-            selectinload(ParkingSession.parking_slot),
+            selectinload(ParkingSession.parking_slot).selectinload(ParkingSlot.parking_lot),
             selectinload(ParkingSession.tariff),
             selectinload(ParkingSession.payment),
         )
         .where(and_(ParkingSession.vehicle_id == vehicle.id, ParkingSession.exit_time.is_(None)))
     )
     if not session:
-        await log_device_event(
+        await log_event(
             "Barrier-Exit-01",
             "INCIDENT_EXIT_NO_SESSION",
             f"Інцидент на виїзді: для авто {plate} відсутня активна сесія. Шлагбаум відкрито в аварійному режимі.",
             is_error=True,
+            parking_lot_id=data.parking_lot_id,
+            user_id=vehicle.user_id,
         )
         return {
             "action": "OPEN_EXIT_BARRIER",
@@ -315,17 +399,27 @@ async def simulate_vehicle_exit(
             "message": "Активну паркувальну сесію не знайдено. Виїзд дозволено в аварійному режимі.",
         }
 
-    # 1. Перевірка чи сесія вже оплачена (онлайн або автоматично за абонементом при в'їзді)
+    lot_id = session.parking_slot.parking_lot_id
+    if data.parking_lot_id is not None and lot_id != data.parking_lot_id:
+        actual_lot = session.parking_slot.parking_lot
+        lot_hint = f" ({actual_lot.address})" if actual_lot else ""
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Активна сесія цього авто відкрита на іншому паркінгу{lot_hint}",
+        )
+
     if session.payment and session.payment.status == PaymentStatus.COMPLETED:
         is_sub_payment = session.payment.method == "subscription"
         session.exit_time = now
         session.parking_slot.status = SlotStatus.AVAILABLE
         await db.commit()
         await invalidate_slots_cache()
-        await log_device_event(
+        await log_event(
             "Barrier-Exit-01",
             "BARRIER_OPENED",
             f"Виїзд дозволено ({'абонемент' if is_sub_payment else 'оплачено'}): {plate}",
+            parking_lot_id=lot_id,
+            user_id=vehicle.user_id,
         )
         return {
             "action": "OPEN_EXIT_BARRIER",
@@ -339,7 +433,6 @@ async def simulate_vehicle_exit(
             ),
         }
 
-    # 2. Резервна перевірка абонемента (якщо водій придбав підписку вже під час паркування)
     if vehicle.user_id is not None:
         active_sub = await has_valid_subscription(db, vehicle.user_id, now)
         if active_sub:
@@ -356,7 +449,13 @@ async def simulate_vehicle_exit(
             session.parking_slot.status = SlotStatus.AVAILABLE
             await db.commit()
             await invalidate_slots_cache()
-            await log_device_event("Barrier-Exit-01", "BARRIER_OPENED", f"Виїзд за абонементом: {plate}")
+            await log_event(
+                "Barrier-Exit-01",
+                "BARRIER_OPENED",
+                f"Виїзд за абонементом «{active_sub.plan.name}»: {plate}",
+                parking_lot_id=lot_id,
+                user_id=vehicle.user_id,
+            )
             return {
                 "action": "OPEN_EXIT_BARRIER",
                 "session_id": session.id,
@@ -365,18 +464,19 @@ async def simulate_vehicle_exit(
                 "message": f"Виїзд дозволено за абонементом «{active_sub.plan.name}».",
             }
 
-    # 3. Розрахунок вартості та блокування виїзду без оплати
     hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
     tariff_name = session.tariff.name if session.tariff else "Стандартний"
     duration_sec = max((now - session.entry_time).total_seconds(), 60)
     billable_hours = max(1, math.ceil(duration_sec / 3600))
     amount = round(billable_hours * hourly_rate, 2)
 
-    await log_device_event(
+    await log_event(
         "Barrier-Exit-01",
         "EXIT_BLOCKED_UNPAID",
-        f"Виїзд заблоковано для {plate}: очікується оплата {amount} грн (тариф «{tariff_name}»)",
+        f"Виїзд заблоковано для {plate}: очікується оплата {amount:.2f} грн (тариф «{tariff_name}»)",
         is_error=True,
+        parking_lot_id=lot_id,
+        user_id=vehicle.user_id,
     )
 
     return {
@@ -417,7 +517,7 @@ async def pay_at_exit_terminal(
 
     hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
     duration_sec = max((now - session.entry_time).total_seconds(), 60)
-    billable_hours = max(1, round(duration_sec / 3600)) # TODO: Was math.ceil, now round
+    billable_hours = max(1, round(duration_sec / 3600))
     amount = round(billable_hours * hourly_rate, 2)
 
     invoice_id = f"term_{session.id}_{uuid.uuid4().hex[:8]}"
@@ -444,10 +544,12 @@ async def pay_at_exit_terminal(
     await invalidate_slots_cache()
 
     plate = session.vehicle.plate_number if session.vehicle else "Невідомо"
-    await log_device_event(
+    await log_event(
         "POS-Terminal-Exit-01",
         "TERMINAL_PAYMENT_BARRIER_OPENED",
         f"Оплачено {amount:.2f} грн на терміналі виїзду для {plate}. Шлагбаум відкрито.",
+        parking_lot_id=session.parking_slot.parking_lot_id,
+        user_id=session.vehicle.user_id if session.vehicle else None,
     )
 
     return {

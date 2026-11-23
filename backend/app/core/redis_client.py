@@ -8,21 +8,32 @@ import redis.asyncio as aioredis
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
 
-SLOTS_CACHE_KEY = "parking:slots_map"
+SLOTS_CACHE_PREFIX = "parking:slots_map"
 EVENTS_LOG_KEY = "parking:device_events"
 
 
-async def get_cached_slots() -> Optional[List[dict[str, Any]]]:
-    data = await redis_client.get(SLOTS_CACHE_KEY)
+def _slots_cache_key(parking_lot_id: Optional[int] = None) -> str:
+    suffix = str(parking_lot_id) if parking_lot_id is not None else "all"
+    return f"{SLOTS_CACHE_PREFIX}:{suffix}"
+
+
+async def get_cached_slots(parking_lot_id: Optional[int] = None) -> Optional[List[dict[str, Any]]]:
+    data = await redis_client.get(_slots_cache_key(parking_lot_id))
     return json.loads(data) if data else None
 
 
-async def set_cached_slots(slots_data: List[dict[str, Any]], ttl: int = 30) -> None:
-    await redis_client.set(SLOTS_CACHE_KEY, json.dumps(slots_data), ex=ttl)
+async def set_cached_slots(
+    slots_data: List[dict[str, Any]],
+    parking_lot_id: Optional[int] = None,
+    ttl: int = 30,
+) -> None:
+    await redis_client.set(_slots_cache_key(parking_lot_id), json.dumps(slots_data), ex=ttl)
 
 
 async def invalidate_slots_cache() -> None:
-    await redis_client.delete(SLOTS_CACHE_KEY)
+    keys = await redis_client.keys(f"{SLOTS_CACHE_PREFIX}*")
+    if keys:
+        await redis_client.delete(*keys)
 
 
 async def log_device_event(device: str, event_type: str, message: str, is_error: bool = False) -> None:
@@ -34,7 +45,7 @@ async def log_device_event(device: str, event_type: str, message: str, is_error:
         "is_error": is_error,
     }
     await redis_client.lpush(EVENTS_LOG_KEY, json.dumps(event, ensure_ascii=False))
-    await redis_client.ltrim(EVENTS_LOG_KEY, 0, 49)  # Зберігаємо останні 50 подій
+    await redis_client.ltrim(EVENTS_LOG_KEY, 0, 49)
 
 
 async def get_device_events(limit: int = 20) -> List[dict[str, Any]]:

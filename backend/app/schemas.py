@@ -14,7 +14,7 @@ class UserRegister(BaseModel):
 
 
 class UserLogin(BaseModel):
-    login: str = Field(..., description="Email або номер телефону")  # Як на прототипі рис. 2.11
+    login: str = Field(..., description="Email або номер телефону")
     password: str
 
 
@@ -110,9 +110,22 @@ class SubscriptionOut(BaseModel):
     valid_until: datetime
 
 
-# --- Паркувальні місця та тарифи ---
+# --- Паркінги, місця та тарифи ---
+class ParkingLotOut(BaseModel):
+    id: int
+    address: str
+    zones: str
+    floors: int
+    total_slots: int = 0
+    available_slots: int = 0
+
+    class Config:
+        from_attributes = True
+
+
 class SlotOut(BaseModel):
     id: int
+    parking_lot_id: int
     number: int
     zone: str
     floor: int
@@ -156,6 +169,8 @@ class ReservationOut(BaseModel):
     id: int
     vehicle_id: int
     plate_number: str
+    parking_lot_id: Optional[int] = None
+    parking_lot_address: Optional[str] = None
     parking_slot_id: int
     slot_label: str
     tariff_id: Optional[int]
@@ -169,6 +184,7 @@ class ReservationOut(BaseModel):
 # --- КПП (В'їзд / Виїзд) та Сесії ---
 class GateScanRequest(BaseModel):
     plate_number: str = Field(..., min_length=4, max_length=15)
+    parking_lot_id: Optional[int] = Field(None, description="ID паркінгу, на якому розташований КПП")
 
     @field_validator("plate_number")
     @classmethod
@@ -179,6 +195,7 @@ class GateScanRequest(BaseModel):
 class GateQrRequest(BaseModel):
     qr_code_data: str = Field(..., description="Рядок із QR-коду бронювання, наприклад PARK-RES-1-USER-2-SLOT-A1")
     vehicle_id: Optional[int] = Field(None, description="ID авто водія (якщо у нього кілька авто)")
+    parking_lot_id: Optional[int] = Field(None, description="ID паркінгу, на якому розташований КПП")
 
 
 class ExitTerminalPayRequest(BaseModel):
@@ -189,6 +206,8 @@ class ExitTerminalPayRequest(BaseModel):
 class SessionOut(BaseModel):
     id: int
     plate_number: str
+    parking_lot_id: Optional[int] = None
+    parking_lot_address: Optional[str] = None
     slot_label: str
     tariff_name: str
     entry_time: datetime
@@ -204,6 +223,8 @@ class ActiveSessionAdminOut(BaseModel):
     vehicle_info: str
     driver_name: str
     is_guest: bool
+    parking_lot_id: Optional[int] = None
+    parking_lot_address: Optional[str] = None
     slot_label: str
     floor: int
     tariff_name: str
@@ -229,7 +250,7 @@ class MockPaymentConfirmRequest(BaseModel):
     )
     simulate_failure: bool = Field(
         default=False,
-        description="Якщо True — імітує відхилення платежу банком (для тест-кейсу помилки оплати)",
+        description="Якщо True — імітує відхилення платежу банком",
     )
 
 
@@ -247,11 +268,15 @@ class PaymentStatusOut(BaseModel):
 
 # --- Адміністрування та моніторинг ---
 class DeviceEventOut(BaseModel):
+    id: Optional[int] = None
     timestamp: str
     device: str
     event_type: str
     message: str
     is_error: bool
+    parking_lot_id: Optional[int] = None
+    parking_lot_address: Optional[str] = None
+    user_id: Optional[int] = None
 
 
 class AdminStatsOut(BaseModel):
@@ -269,6 +294,8 @@ class ActiveReservationAdminOut(BaseModel):
     plate_number: str
     vehicle_info: str
     driver_name: str
+    parking_lot_id: Optional[int] = None
+    parking_lot_address: Optional[str] = None
     slot_label: str
     floor: int
     tariff_name: str

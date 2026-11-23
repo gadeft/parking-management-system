@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   CalendarClock,
   Car,
   CheckCircle2,
   Clock,
   CreditCard,
+  MapPin,
   Plus,
   RefreshCw,
   Search,
@@ -27,7 +28,12 @@ import {
 
 type ReservationSortMode = 'active_first' | 'newest' | 'oldest';
 
-export const DriverView: React.FC = () => {
+interface DriverViewProps {
+  selectedLotId: number | null;
+  onLotsChanged?: () => void;
+}
+
+export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsChanged }) => {
   const [slots, setSlots] = useState<Slot[]>([]);
   const [tariffs, setTariffs] = useState<Tariff[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
@@ -58,11 +64,14 @@ export const DriverView: React.FC = () => {
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const loadAllData = async () => {
+  const loadAllData = useCallback(async () => {
     try {
+      const slotsQuery =
+        selectedLotId !== null ? `/api/parking/slots?parking_lot_id=${selectedLotId}` : '/api/parking/slots';
+
       const [slotsData, tariffsData, vehiclesData, resData, sesData, plansData, subData] =
         await Promise.all([
-          apiRequest<Slot[]>('/api/parking/slots'),
+          apiRequest<Slot[]>(slotsQuery),
           apiRequest<Tariff[]>('/api/parking/tariffs'),
           apiRequest<Vehicle[]>('/api/parking/vehicles'),
           apiRequest<Reservation[]>('/api/parking/reservations'),
@@ -87,13 +96,18 @@ export const DriverView: React.FC = () => {
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     }
-  };
+  }, [selectedLotId, selectedVehicleId, selectedTariffId]);
+
+  useEffect(() => {
+    setSelectedFloor('all');
+    setBookingSlot(null);
+  }, [selectedLotId]);
 
   useEffect(() => {
     loadAllData();
     const timer = setInterval(loadAllData, 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [loadAllData]);
 
   const handleCreateReservation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,6 +129,7 @@ export const DriverView: React.FC = () => {
       setBookingSlot(null);
       setNotice({ type: 'ok', text: `Місце ${bookingSlot.label} успішно заброньовано!` });
       await loadAllData();
+      onLotsChanged?.();
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     } finally {
@@ -127,6 +142,7 @@ export const DriverView: React.FC = () => {
       await apiRequest(`/api/parking/reservations/${id}`, { method: 'DELETE' });
       setNotice({ type: 'ok', text: 'Бронювання скасовано' });
       await loadAllData();
+      onLotsChanged?.();
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     }
@@ -205,6 +221,7 @@ export const DriverView: React.FC = () => {
     try {
       await apiRequest(`/api/parking/vehicles/${id}`, { method: 'DELETE' });
       await loadAllData();
+      onLotsChanged?.();
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     }
@@ -332,7 +349,7 @@ export const DriverView: React.FC = () => {
       {/* Верхня панель зведення */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <div className="text-xs font-medium text-slate-500 uppercase">Вільні місця</div>
+          <div className="text-xs font-medium text-slate-500 uppercase">Вільні місця (паркінг)</div>
           <div className="text-2xl font-bold text-emerald-600 mt-1">
             {freeCount} <span className="text-sm font-normal text-slate-400">/ {slots.length}</span>
           </div>
@@ -378,7 +395,10 @@ export const DriverView: React.FC = () => {
               ))}
             </select>
             <button
-              onClick={loadAllData}
+              onClick={() => {
+                loadAllData();
+                onLotsChanged?.();
+              }}
               title="Оновити карту"
               className="p-2 rounded-xl border border-slate-300 hover:bg-slate-50"
             >
@@ -543,7 +563,7 @@ export const DriverView: React.FC = () => {
                 className="p-4 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-4"
               >
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-bold text-slate-900">{s.plate_number}</span>
                     <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
                       Місце {s.slot_label}
@@ -554,6 +574,12 @@ export const DriverView: React.FC = () => {
                       </span>
                     )}
                   </div>
+                  {s.parking_lot_address && (
+                    <div className="text-xs text-slate-600 flex items-center gap-1 mt-1">
+                      <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span>{s.parking_lot_address}</span>
+                    </div>
+                  )}
                   <div className="text-xs text-slate-500 mt-1">
                     Тариф: {s.tariff_name} • Тривалість: {s.duration_minutes} хв • В'їзд:{' '}
                     {new Date(s.entry_time).toLocaleString('uk-UA')}
@@ -618,7 +644,7 @@ export const DriverView: React.FC = () => {
                 className="p-4 rounded-xl border border-slate-200 flex items-center justify-between gap-4"
               >
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-bold text-slate-900">Місце {r.slot_label}</span>
                     <span className="text-xs font-mono bg-slate-100 px-2 py-0.5 rounded">
                       {r.plate_number}
@@ -633,6 +659,12 @@ export const DriverView: React.FC = () => {
                       {r.status}
                     </span>
                   </div>
+                  {r.parking_lot_address && (
+                    <div className="text-xs text-slate-600 flex items-center gap-1">
+                      <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span>{r.parking_lot_address}</span>
+                    </div>
+                  )}
                   <div className="text-xs text-slate-500">Тариф: {r.tariff_name}</div>
                   <div className="text-xs text-slate-500">
                     {new Date(r.start_time).toLocaleString('uk-UA')} —{' '}
@@ -662,7 +694,7 @@ export const DriverView: React.FC = () => {
         )}
       </div>
 
-      {/* Автомобілі та абонементи */}
+      {/* Автомобілі та спільні абонементи */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
           <h2 className="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2">
@@ -751,7 +783,7 @@ export const DriverView: React.FC = () => {
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
           <h2 className="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-blue-600" /> Абонементи паркінгу
+            <ShieldCheck className="w-5 h-5 text-blue-600" /> Абонементи мережі паркінгів
           </h2>
           <div className="max-h-[300px] overflow-y-auto pr-1 space-y-3">
             {plans.map((p) => (

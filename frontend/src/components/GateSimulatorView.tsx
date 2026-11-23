@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   CreditCard,
+  MapPin,
   QrCode,
   ScanLine,
 } from 'lucide-react';
@@ -17,7 +18,17 @@ interface GateResponse {
   message: string;
 }
 
-export const GateSimulatorView: React.FC = () => {
+interface GateSimulatorViewProps {
+  selectedLotId: number | null;
+  selectedLotAddress?: string;
+  onLotsChanged?: () => void;
+}
+
+export const GateSimulatorView: React.FC<GateSimulatorViewProps> = ({
+  selectedLotId,
+  selectedLotAddress,
+  onLotsChanged,
+}) => {
   const [entryPlate, setEntryPlate] = useState('AA4589KB');
   const [qrCode, setQrCode] = useState('');
   const [exitPlate, setExitPlate] = useState('AA4589KB');
@@ -32,9 +43,13 @@ export const GateSimulatorView: React.FC = () => {
     try {
       const res = await apiRequest<GateResponse>('/api/gate/entry', {
         method: 'POST',
-        body: JSON.stringify({ plate_number: entryPlate }),
+        body: JSON.stringify({
+          plate_number: entryPlate,
+          parking_lot_id: selectedLotId,
+        }),
       });
       setGateLog(res);
+      onLotsChanged?.();
     } catch (err: any) {
       setGateError(err.message);
       setGateLog(null);
@@ -47,9 +62,13 @@ export const GateSimulatorView: React.FC = () => {
     try {
       const res = await apiRequest<GateResponse>('/api/gate/entry-qr', {
         method: 'POST',
-        body: JSON.stringify({ qr_code_data: qrCode }),
+        body: JSON.stringify({
+          qr_code_data: qrCode,
+          parking_lot_id: selectedLotId,
+        }),
       });
       setGateLog(res);
+      onLotsChanged?.();
     } catch (err: any) {
       setGateError(err.message);
       setGateLog(null);
@@ -62,9 +81,13 @@ export const GateSimulatorView: React.FC = () => {
     try {
       const res = await apiRequest<GateResponse>('/api/gate/exit', {
         method: 'POST',
-        body: JSON.stringify({ plate_number: exitPlate }),
+        body: JSON.stringify({
+          plate_number: exitPlate,
+          parking_lot_id: selectedLotId,
+        }),
       });
       setGateLog(res);
+      onLotsChanged?.();
     } catch (err: any) {
       setGateError(err.message);
       setGateLog(null);
@@ -84,6 +107,7 @@ export const GateSimulatorView: React.FC = () => {
         }),
       });
       setGateLog(res);
+      onLotsChanged?.();
     } catch (err: any) {
       setGateError(err.message);
     } finally {
@@ -95,13 +119,21 @@ export const GateSimulatorView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <div className="bg-slate-900 text-white p-5 rounded-2xl">
-        <h2 className="text-lg font-bold flex items-center gap-2">
-          <ScanLine className="w-5 h-5 text-emerald-400" /> Емулятор терміналу КПП (ANPR + Шлагбаум)
-        </h2>
-        <p className="text-xs text-slate-300 mt-1">
-          Моделює роботу камер розпізнавання номерів, сканера QR-кодів, POS-терміналу виїзду та шлагбаумів
-        </p>
+      <div className="bg-slate-900 text-white p-5 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold flex items-center gap-2">
+            <ScanLine className="w-5 h-5 text-emerald-400" /> Емулятор терміналу КПП (ANPR + Шлагбаум)
+          </h2>
+          <p className="text-xs text-slate-300 mt-1">
+            Моделює роботу камер розпізнавання номерів, сканера QR-кодів, POS-терміналу виїзду та шлагбаумів
+          </p>
+        </div>
+        {selectedLotAddress && (
+          <div className="px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5">
+            <MapPin className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>{selectedLotAddress}</span>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

@@ -6,8 +6,18 @@ export interface AuthSession {
   full_name: string;
 }
 
+export interface ParkingLot {
+  id: number;
+  address: string;
+  zones: string;
+  floors: number;
+  total_slots: number;
+  available_slots: number;
+}
+
 export interface Slot {
   id: number;
+  parking_lot_id: number;
   number: number;
   zone: string;
   floor: number;
@@ -48,6 +58,8 @@ export interface Reservation {
   id: number;
   vehicle_id: number;
   plate_number: string;
+  parking_lot_id?: number | null;
+  parking_lot_address?: string | null;
   parking_slot_id: number;
   slot_label: string;
   tariff_id: number | null;
@@ -61,6 +73,8 @@ export interface Reservation {
 export interface ParkingSessionItem {
   id: number;
   plate_number: string;
+  parking_lot_id?: number | null;
+  parking_lot_address?: string | null;
   slot_label: string;
   tariff_name: string;
   entry_time: string;
@@ -71,11 +85,15 @@ export interface ParkingSessionItem {
 }
 
 export interface DeviceEvent {
+  id?: number;
   timestamp: string;
   device: string;
   event_type: string;
   message: string;
   is_error: boolean;
+  parking_lot_id?: number | null;
+  parking_lot_address?: string | null;
+  user_id?: number | null;
 }
 
 export interface ActiveSessionAdminItem {
@@ -84,6 +102,8 @@ export interface ActiveSessionAdminItem {
   vehicle_info: string;
   driver_name: string;
   is_guest: boolean;
+  parking_lot_id?: number | null;
+  parking_lot_address?: string | null;
   slot_label: string;
   floor: number;
   tariff_name: string;
@@ -98,6 +118,8 @@ export interface ActiveReservationAdminItem {
   plate_number: string;
   vehicle_info: string;
   driver_name: string;
+  parking_lot_id?: number | null;
+  parking_lot_address?: string | null;
   slot_label: string;
   floor: number;
   tariff_name: string;
@@ -117,6 +139,7 @@ export interface AdminStats {
 }
 
 const SESSION_KEY = 'smart_parking_session';
+const SELECTED_LOT_KEY = 'smart_parking_selected_lot';
 
 export function getStoredSession(): AuthSession | null {
   const raw = localStorage.getItem(SESSION_KEY);
@@ -128,6 +151,21 @@ export function saveStoredSession(session: AuthSession | null): void {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session));
   } else {
     localStorage.removeItem(SESSION_KEY);
+  }
+}
+
+export function getStoredParkingLotId(): number | null {
+  const raw = localStorage.getItem(SELECTED_LOT_KEY);
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function saveStoredParkingLotId(lotId: number | null): void {
+  if (lotId !== null) {
+    localStorage.setItem(SELECTED_LOT_KEY, String(lotId));
+  } else {
+    localStorage.removeItem(SELECTED_LOT_KEY);
   }
 }
 
@@ -187,4 +225,27 @@ export async function apiRequest<T>(
   }
 
   return response.json();
+}
+
+export async function downloadApiFile(url: string, fallbackFilename: string): Promise<void> {
+  const session = getStoredSession();
+  const headers = new Headers();
+  if (session?.access_token) {
+    headers.set('Authorization', `Bearer ${session.access_token}`);
+  }
+
+  const response = await fetch(url, { headers });
+  if (!response.ok) {
+    throw new Error(`Помилка завантаження файлу (HTTP ${response.status})`);
+  }
+
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = fallbackFilename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
 }

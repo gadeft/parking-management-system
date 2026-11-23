@@ -1,4 +1,3 @@
-import math
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 import uuid
@@ -9,10 +8,12 @@ from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.logger import log_event
 from app.core.redis_client import get_cached_slots, invalidate_slots_cache, set_cached_slots
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models import (
+    ParkingLot,
     ParkingSession,
     ParkingSlot,
     PaymentStatus,
@@ -26,6 +27,7 @@ from app.models import (
     SubscriptionPlan,
 )
 from app.schemas import (
+    ParkingLotOut,
     ReservationCreate,
     ReservationOut,
     SessionOut,
@@ -77,39 +79,86 @@ async def sync_expired_reservations(db: AsyncSession) -> None:
     now = datetime.now(timezone.utc)
     expired_res = (
         await db.scalars(
-            select(Reservation).where(
-                and_(Reservation.status == "active", Reservation.end_time < now)
-            )
+            select(Reservation)
+            .options(selectinload(Reservation.vehicle), selectinload(Reservation.parking_slot))
+            .where(and_(Reservation.status == "active", Reservation.end_time < now))
         )
     ).all()
 
     if expired_res:
+        expired_logs = []
         for res in expired_res:
             res.status = "expired"
-            slot = await db.get(ParkingSlot, res.parking_slot_id)
+            slot = res.parking_slot or await db.get(ParkingSlot, res.parking_slot_id)
             if slot and slot.status == SlotStatus.RESERVED:
                 slot.status = SlotStatus.AVAILABLE
+            plate = res.vehicle.plate_number if res.vehicle else f"#{res.vehicle_id}"
+            slot_label = f"{slot.zone}{slot.number}" if slot else f"#{res.parking_slot_id}"
+            expired_logs.append(
+                (
+                    f"Термін бронювання #{res.id} (авто {plate}, місце {slot_label}) вичерпано — місце звільнено",
+                    slot.parking_lot_id if slot else None,
+                    res.user_id,
+                )
+            )
         await db.commit()
         await invalidate_slots_cache()
+        for msg, lot_id, uid in expired_logs:
+            await log_event(
+                "Reservation-Service",
+                "RESERVATION_EXPIRED",
+                msg,
+                parking_lot_id=lot_id,
+                user_id=uid,
+            )
+
+
+@router.get("/lots", response_model=List[ParkingLotOut])
+async def get_parking_lots(db: AsyncSession = Depends(get_db)):
+    """Повертає список усіх паркінгів мережі з кількістю вільних місць."""
+    await sync_expired_reservations(db)
+    lots = (
+        await db.scalars(
+            select(ParkingLot)
+            .options(selectinload(ParkingLot.slots))
+            .order_by(ParkingLot.id.asc())
+        )
+    ).all()
+
+    return [
+        ParkingLotOut(
+            id=lot.id,
+            address=lot.address,
+            zones=lot.zones,
+            floors=lot.floors,
+            total_slots=len(lot.slots),
+            available_slots=sum(1 for s in lot.slots if s.status == SlotStatus.AVAILABLE),
+        )
+        for lot in lots
+    ]
 
 
 @router.get("/slots", response_model=List[SlotOut])
-async def get_parking_slots(db: AsyncSession = Depends(get_db)):
+async def get_parking_slots(
+    parking_lot_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+):
     await sync_expired_reservations(db)
 
-    cached = await get_cached_slots()
+    cached = await get_cached_slots(parking_lot_id)
     if cached is not None:
         return cached
 
-    slots = (
-        await db.scalars(
-            select(ParkingSlot).order_by(ParkingSlot.floor, ParkingSlot.zone, ParkingSlot.number)
-        )
-    ).all()
+    stmt = select(ParkingSlot).order_by(ParkingSlot.floor, ParkingSlot.zone, ParkingSlot.number)
+    if parking_lot_id is not None:
+        stmt = stmt.where(ParkingSlot.parking_lot_id == parking_lot_id)
+
+    slots = (await db.scalars(stmt)).all()
 
     result = [
         {
             "id": s.id,
+            "parking_lot_id": s.parking_lot_id,
             "number": s.number,
             "zone": s.zone,
             "floor": s.floor,
@@ -118,7 +167,7 @@ async def get_parking_slots(db: AsyncSession = Depends(get_db)):
         }
         for s in slots
     ]
-    await set_cached_slots(result, ttl=30)
+    await set_cached_slots(result, parking_lot_id=parking_lot_id, ttl=30)
     return result
 
 
@@ -150,7 +199,11 @@ def detect_vehicle_type(raw_data: dict, model_name: str) -> str:
 
     category = str(raw_data.get("vehicleType") or raw_data.get("category") or "").upper()
     model_lower = model_name.lower()
-    suv_keywords = ("rav4", "tucson", "sportage", "x5", "x3", "q5", "q7", "tiguan", "touareg", "kodiaq", "karoq", "duster", "cr-v", "cx-5", "prado", "cayenne")
+    suv_keywords = (
+        "rav4", "tucson", "sportage", "x5", "x3", "q5", "q7",
+        "tiguan", "touareg", "kodiaq", "karoq", "duster", "cr-v",
+        "cx-5", "prado", "cayenne",
+    )
     if category in {"B2", "SUV"} or any(kw in model_lower for kw in suv_keywords):
         return "suv"
 
@@ -239,7 +292,6 @@ async def add_vehicle(
     model = (data.model or "").strip()
     car_type = (data.type or "sedan").strip() or "sedan"
 
-    # Якщо користувач ввів лише номер — автоматично підтягуємо марку та модель із Polis.ua
     if not brand or not model:
         lookup = await fetch_vehicle_from_polis_ua(plate)
         if not lookup.found or not lookup.brand or not lookup.model:
@@ -260,6 +312,12 @@ async def add_vehicle(
             existing.model = model
             await db.commit()
             await db.refresh(existing)
+            await log_event(
+                "Driver-Portal",
+                "VEHICLE_ADDED",
+                f"Водій {current_user.surname} {current_user.name} прив'язав авто {plate} ({brand} {model})",
+                user_id=current_user.id,
+            )
             return existing
 
         raise HTTPException(
@@ -277,6 +335,12 @@ async def add_vehicle(
     db.add(vehicle)
     await db.commit()
     await db.refresh(vehicle)
+    await log_event(
+        "Driver-Portal",
+        "VEHICLE_ADDED",
+        f"Водій {current_user.surname} {current_user.name} додав авто {plate} ({brand} {model})",
+        user_id=current_user.id,
+    )
     return vehicle
 
 
@@ -292,7 +356,6 @@ async def delete_vehicle(
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Автомобіль не знайдено")
 
-    # 1. Забороняємо видалення, якщо авто зараз на території паркінгу
     active_session = await db.scalar(
         select(ParkingSession).where(
             and_(ParkingSession.vehicle_id == vehicle.id, ParkingSession.exit_time.is_(None))
@@ -304,7 +367,6 @@ async def delete_vehicle(
             detail="Неможливо видалити автомобіль, доки він перебуває на паркінгу",
         )
 
-    # 2. Звільняємо місця, якщо на це авто були активні бронювання
     active_reservations = (
         await db.scalars(
             select(Reservation).where(
@@ -320,7 +382,7 @@ async def delete_vehicle(
                 slot.status = SlotStatus.AVAILABLE
         await invalidate_slots_cache()
 
-    # 3. Відв'язуємо завершені історичні сесії та видаляємо автомобіль
+    plate_copy = vehicle.plate_number
     await db.execute(
         update(ParkingSession)
         .where(ParkingSession.vehicle_id == vehicle.id)
@@ -328,6 +390,12 @@ async def delete_vehicle(
     )
     await db.delete(vehicle)
     await db.commit()
+    await log_event(
+        "Driver-Portal",
+        "VEHICLE_DELETED",
+        f"Водій {current_user.surname} {current_user.name} видалив авто {plate_copy}",
+        user_id=current_user.id,
+    )
 
 
 # --- Абонементи ---
@@ -409,6 +477,13 @@ async def initiate_subscription_payment(
     )
     checkout_url = mono_url or f"/api/payments/mock-checkout/{invoice_id}"
 
+    await log_event(
+        "Payment-Gateway",
+        "SUBSCRIPTION_CHECKOUT_CREATED",
+        f"Сформовано рахунок {invoice_id} на абонемент «{plan.name}» ({plan.price:.2f} грн) для {current_user.surname} {current_user.name}",
+        user_id=current_user.id,
+    )
+
     return SubscriptionCheckoutResponse(
         payment_id=payment.id,
         invoice_id=invoice_id,
@@ -428,7 +503,6 @@ async def activate_subscription_after_payment(
 
     now = datetime.now(timezone.utc)
 
-    # Перевіряємо, чи є у користувача чинний абонемент із найпізнішою датою завершення
     latest_sub = await db.scalar(
         select(Subscription)
         .where(
@@ -448,14 +522,22 @@ async def activate_subscription_after_payment(
     else:
         base_date = now
 
+    valid_until = base_date + timedelta(days=plan.days)
     new_sub = Subscription(
         user_id=user_id,
         plan_id=plan.id,
-        valid_until=base_date + timedelta(days=plan.days),
+        valid_until=valid_until,
     )
     db.add(new_sub)
     await db.commit()
     await db.refresh(new_sub)
+
+    await log_event(
+        "Subscription-Service",
+        "SUBSCRIPTION_ACTIVATED",
+        f"Активовано абонемент «{plan.name}» (дійсний до {valid_until.strftime('%d.%m.%Y %H:%M')} UTC)",
+        user_id=user_id,
+    )
     return new_sub
 
 
@@ -504,6 +586,8 @@ async def create_reservation(
             detail="Час завершення бронювання не може бути в минулому",
         )
 
+    lot = await db.get(ParkingLot, slot.parking_lot_id)
+
     reservation = Reservation(
         user_id=current_user.id,
         vehicle_id=vehicle.id,
@@ -520,18 +604,30 @@ async def create_reservation(
     await db.refresh(reservation)
     await invalidate_slots_cache()
 
+    slot_label = f"{slot.zone}{slot.number}"
+    lot_hint = f" ({lot.address})" if lot else ""
+    await log_event(
+        "Reservation-Service",
+        "RESERVATION_CREATED",
+        f"Оформлено бронювання #{reservation.id}: авто {vehicle.plate_number}, місце {slot_label}{lot_hint}, на {data.duration_hours} год (тариф «{tariff.name}»)",
+        parking_lot_id=slot.parking_lot_id,
+        user_id=current_user.id,
+    )
+
     return ReservationOut(
         id=reservation.id,
         vehicle_id=vehicle.id,
         plate_number=vehicle.plate_number,
+        parking_lot_id=slot.parking_lot_id,
+        parking_lot_address=lot.address if lot else None,
         parking_slot_id=slot.id,
-        slot_label=f"{slot.zone}{slot.number}",
+        slot_label=slot_label,
         tariff_id=tariff.id,
         tariff_name=tariff.name,
         start_time=reservation.start_time,
         end_time=reservation.end_time,
         status=reservation.status,
-        qr_code_data=f"PARK-RES-{reservation.id}-USER-{current_user.id}-SLOT-{slot.zone}{slot.number}",
+        qr_code_data=f"PARK-RES-{reservation.id}-USER-{current_user.id}-SLOT-{slot_label}",
     )
 
 
@@ -546,7 +642,7 @@ async def get_my_reservations(
             select(Reservation)
             .options(
                 selectinload(Reservation.vehicle),
-                selectinload(Reservation.parking_slot),
+                selectinload(Reservation.parking_slot).selectinload(ParkingSlot.parking_lot),
                 selectinload(Reservation.tariff),
             )
             .where(Reservation.user_id == current_user.id)
@@ -559,6 +655,12 @@ async def get_my_reservations(
             id=r.id,
             vehicle_id=r.vehicle_id,
             plate_number=r.vehicle.plate_number,
+            parking_lot_id=r.parking_slot.parking_lot_id if r.parking_slot else None,
+            parking_lot_address=(
+                r.parking_slot.parking_lot.address
+                if r.parking_slot and r.parking_slot.parking_lot
+                else None
+            ),
             parking_slot_id=r.parking_slot_id,
             slot_label=f"{r.parking_slot.zone}{r.parking_slot.number}",
             tariff_id=r.tariff_id,
@@ -579,20 +681,30 @@ async def cancel_reservation(
     db: AsyncSession = Depends(get_db),
 ):
     res = await db.scalar(
-        select(Reservation).where(
-            and_(Reservation.id == reservation_id, Reservation.user_id == current_user.id)
-        )
+        select(Reservation)
+        .options(selectinload(Reservation.vehicle), selectinload(Reservation.parking_slot))
+        .where(and_(Reservation.id == reservation_id, Reservation.user_id == current_user.id))
     )
     if not res or res.status != "active":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Активне бронювання не знайдено")
 
     res.status = "cancelled"
-    slot = await db.get(ParkingSlot, res.parking_slot_id)
+    slot = res.parking_slot or await db.get(ParkingSlot, res.parking_slot_id)
     if slot and slot.status == SlotStatus.RESERVED:
         slot.status = SlotStatus.AVAILABLE
 
     await db.commit()
     await invalidate_slots_cache()
+
+    plate = res.vehicle.plate_number if res.vehicle else "—"
+    slot_label = f"{slot.zone}{slot.number}" if slot else f"#{res.parking_slot_id}"
+    await log_event(
+        "Reservation-Service",
+        "RESERVATION_CANCELLED",
+        f"Водій скасував бронювання #{res.id} (авто {plate}, місце {slot_label})",
+        parking_lot_id=slot.parking_lot_id if slot else None,
+        user_id=current_user.id,
+    )
     return {"message": "Бронювання скасовано"}
 
 
@@ -613,7 +725,7 @@ async def get_my_sessions(
             select(ParkingSession)
             .options(
                 selectinload(ParkingSession.vehicle),
-                selectinload(ParkingSession.parking_slot),
+                selectinload(ParkingSession.parking_slot).selectinload(ParkingSlot.parking_lot),
                 selectinload(ParkingSession.tariff),
                 selectinload(ParkingSession.payment),
             )
@@ -628,7 +740,7 @@ async def get_my_sessions(
         end_ref = s.exit_time or now
         duration_sec = max((end_ref - s.entry_time).total_seconds(), 60)
         duration_min = int(duration_sec // 60)
-        billable_hours = max(1, round(duration_sec / 3600)) # TODO: Maybe fix. Before was math.ceil, not round
+        billable_hours = max(1, round(duration_sec / 3600))
         hourly_rate = s.tariff.price_per_hour if s.tariff else 40.0
         is_paid = bool(s.payment and s.payment.status == PaymentStatus.COMPLETED)
         calculated_amount = (
@@ -641,6 +753,12 @@ async def get_my_sessions(
             SessionOut(
                 id=s.id,
                 plate_number=s.vehicle.plate_number,
+                parking_lot_id=s.parking_slot.parking_lot_id if s.parking_slot else None,
+                parking_lot_address=(
+                    s.parking_slot.parking_lot.address
+                    if s.parking_slot and s.parking_slot.parking_lot
+                    else None
+                ),
                 slot_label=f"{s.parking_slot.zone}{s.parking_slot.number}",
                 tariff_name=s.tariff.name if s.tariff else "Архівний тариф",
                 entry_time=s.entry_time,

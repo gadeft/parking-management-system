@@ -2,7 +2,6 @@ import base64
 import hashlib
 import hmac
 import json
-import math
 import os
 import uuid
 from datetime import datetime, timezone
@@ -18,10 +17,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.redis_client import log_device_event
+from app.core.logger import log_event
 from app.core.security import get_current_user
 from app.database import get_db
-from app.models import ParkingSession, Payment, PaymentStatus, User
+from app.models import ParkingSession, ParkingSlot, Payment, PaymentStatus, User
 from app.routers.parking import activate_subscription_after_payment
 from app.schemas import CheckoutResponse, MockPaymentConfirmRequest, PaymentStatusOut
 
@@ -32,13 +31,6 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "parking_webhook_hmac_secret_2026")
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8080").rstrip("/")
 
 _MONOBANK_PUBKEY_PEM: Optional[bytes] = None
-
-
-# TODO: Delete
-# class InternalWebhookPayload(BaseModel):
-#     invoiceId: str
-#     status: str  # success | failure
-#     method: Optional[str] = "card"
 
 
 def generate_internal_signature(invoice_id: str, payment_status: str) -> str:
@@ -71,7 +63,7 @@ async def verify_monobank_signature(raw_body: bytes, x_sign_b64: str) -> bool:
         public_key.verify(signature_bytes, raw_body, ec.ECDSA(hashes.SHA256()))
         return True
     except (InvalidSignature, Exception):
-        _MONOBANK_PUBKEY_PEM = None  # Скидаємо кеш ключа у разі ротації ключів банком
+        _MONOBANK_PUBKEY_PEM = None
         return False
 
 
@@ -116,12 +108,13 @@ async def initiate_session_payment(
         select(ParkingSession)
         .options(
             selectinload(ParkingSession.vehicle),
+            selectinload(ParkingSession.parking_slot),
             selectinload(ParkingSession.tariff),
             selectinload(ParkingSession.payment),
         )
         .where(ParkingSession.id == session_id)
     )
-    if not session or session.vehicle.user_id != current_user.id:
+    if not session or not session.vehicle or session.vehicle.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Паркувальну сесію не знайдено")
 
     if session.payment and session.payment.status == PaymentStatus.COMPLETED:
@@ -130,8 +123,9 @@ async def initiate_session_payment(
     now = datetime.now(timezone.utc)
     end_ref = session.exit_time or now
     duration_sec = max((end_ref - session.entry_time).total_seconds(), 60)
-    billable_hours = max(1, round(duration_sec / 3600)) # TODO: was math.ceil
-    amount = round(billable_hours * session.tariff.price_per_hour, 2)
+    billable_hours = max(1, round(duration_sec / 3600))
+    hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
+    amount = round(billable_hours * hourly_rate, 2)
 
     invoice_id = f"ses_{session.id}_{uuid.uuid4().hex[:8]}"
 
@@ -161,6 +155,15 @@ async def initiate_session_payment(
     )
     checkout_url = mono_url or f"/api/payments/mock-checkout/{invoice_id}"
 
+    lot_id = session.parking_slot.parking_lot_id if session.parking_slot else None
+    await log_event(
+        "Payment-Gateway",
+        "SESSION_CHECKOUT_CREATED",
+        f"Сформовано рахунок {invoice_id} на суму {amount:.2f} грн за паркування авто {session.vehicle.plate_number} (сесія #{session.id})",
+        parking_lot_id=lot_id,
+        user_id=current_user.id,
+    )
+
     return CheckoutResponse(
         payment_id=payment.id,
         invoice_id=invoice_id,
@@ -168,6 +171,31 @@ async def initiate_session_payment(
         status="pending",
         checkout_url=checkout_url,
     )
+
+
+async def _resolve_invoice_context(
+    db: AsyncSession, invoice_id: str
+) -> tuple[Optional[int], Optional[int]]:
+    """Визначає parking_lot_id та user_id за кодом рахунку (ses_... або sub_...)."""
+    parts = invoice_id.split("_")
+    if invoice_id.startswith("ses_") and len(parts) >= 2 and parts[1].isdigit():
+        ses = await db.scalar(
+            select(ParkingSession)
+            .options(
+                selectinload(ParkingSession.parking_slot),
+                selectinload(ParkingSession.vehicle),
+            )
+            .where(ParkingSession.id == int(parts[1]))
+        )
+        if ses:
+            lot_id = ses.parking_slot.parking_lot_id if ses.parking_slot else None
+            uid = ses.vehicle.user_id if ses.vehicle else None
+            return lot_id, uid
+
+    if invoice_id.startswith("sub_") and len(parts) >= 2 and parts[1].isdigit():
+        return None, int(parts[1])
+
+    return None, None
 
 
 @router.post("/webhook", status_code=status.HTTP_200_OK)
@@ -180,7 +208,6 @@ async def payment_gateway_webhook(
     raw_body = await request.body()
     body = json.loads(raw_body.decode("utf-8"))
 
-    # Monobank передає наш код у полі reference; локальний симулятор — у полі invoiceId
     our_invoice_id = body.get("reference") or body.get("invoiceId")
     tx_status = body.get("status")
     chosen_method = body.get("paymentMethod") or body.get("method") or "monobank"
@@ -188,7 +215,6 @@ async def payment_gateway_webhook(
     if not our_invoice_id or not tx_status:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Некоректний формат webhook")
 
-    # 1. Верифікація підпису: або реальний X-Sign від Monobank, або локальний HMAC
     if x_sign:
         is_valid = await verify_monobank_signature(raw_body, x_sign)
         if not is_valid:
@@ -198,7 +224,6 @@ async def payment_gateway_webhook(
         if not x_internal_sign or not hmac.compare_digest(x_internal_sign, expected_sign):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недійсний внутрішній підпис")
 
-    # 2. Ігноруємо проміжні статуси Monobank (created, processing, hold), щоб не скасувати платіж завчасно
     if tx_status in {"created", "processing", "hold"}:
         return {"status": "intermediate_ignored", "tx_status": tx_status}
 
@@ -208,6 +233,8 @@ async def payment_gateway_webhook(
 
     if payment.status == PaymentStatus.COMPLETED:
         return {"status": "already_processed", "invoice_id": our_invoice_id}
+
+    lot_id, user_id = await _resolve_invoice_context(db, our_invoice_id)
 
     if tx_status == "success":
         payment.status = PaymentStatus.COMPLETED
@@ -221,22 +248,25 @@ async def payment_gateway_webhook(
                     db, user_id=int(parts[1]), plan_id=int(parts[2])
                 )
 
-        await log_device_event(
+        await log_event(
             "Payment-Gateway",
             "PAYMENT_COMPLETED",
-            f"Підтверджено оплату {payment.amount} грн (метод: {chosen_method}, рахунок: {our_invoice_id})",
+            f"Підтверджено оплату {payment.amount:.2f} грн (метод: {chosen_method}, рахунок: {our_invoice_id})",
+            parking_lot_id=lot_id,
+            user_id=user_id,
         )
         return {"status": "ok", "payment_status": "completed"}
 
-    # Остаточна невдача (failure, expired, reversed)
     payment.status = PaymentStatus.FAILED
     payment.method = chosen_method
     await db.commit()
-    await log_device_event(
+    await log_event(
         "Payment-Gateway",
         "PAYMENT_FAILED",
         f"Відхилено оплату за рахунком {our_invoice_id} (статус: {tx_status})",
         is_error=True,
+        parking_lot_id=lot_id,
+        user_id=user_id,
     )
     return {"status": "ok", "payment_status": "failed"}
 
@@ -258,7 +288,6 @@ async def confirm_mock_payment(
     tx_status = "failure" if data.simulate_failure else "success"
     signature = generate_internal_signature(invoice_id, tx_status)
 
-    # Викликаємо локальний webhook через внутрішній HTTP-клієнт із криптографічним підписом
     async with httpx.AsyncClient(base_url="http://127.0.0.1:8000") as client:
         resp = await client.post(
             "/api/payments/webhook",

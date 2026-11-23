@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logger import log_event
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -42,6 +43,13 @@ async def register_user(data: UserRegister, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(new_user)
 
+    await log_event(
+        "Auth-Service",
+        "USER_REGISTERED",
+        f"Зареєстровано нового водія: {new_user.surname} {new_user.name} ({new_user.email})",
+        user_id=new_user.id,
+    )
+
     access_token = create_access_token(user_id=new_user.id, role=new_user.role)
     refresh_token = await create_refresh_token(user_id=new_user.id)
     return TokenResponse(
@@ -59,10 +67,24 @@ async def login_user(data: UserLogin, db: AsyncSession = Depends(get_db)):
         select(User).where(or_(User.email == data.login, User.phone == data.login))
     )
     if not user or not verify_password(data.password, user.password_hash):
+        await log_event(
+            "Auth-Service",
+            "USER_LOGIN_FAILED",
+            f"Невдала спроба входу в систему для логіна: {data.login}",
+            is_error=True,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Невірний логін або пароль",
         )
+
+    role_label = "Адміністратор" if user.role == UserRole.ADMIN else "Водій"
+    await log_event(
+        "Auth-Service",
+        "USER_LOGIN",
+        f"Вхід у систему: {user.surname} {user.name} ({role_label})",
+        user_id=user.id,
+    )
 
     access_token = create_access_token(user_id=user.id, role=user.role)
     refresh_token = await create_refresh_token(user_id=user.id)
@@ -96,6 +118,7 @@ async def refresh_tokens(data: RefreshTokenRequest, db: AsyncSession = Depends(g
 @router.post("/logout", status_code=status.HTTP_200_OK)
 async def logout_user(data: RefreshTokenRequest):
     await revoke_refresh_token(data.refresh_token)
+    await log_event("Auth-Service", "USER_LOGOUT", "Вихід користувача із системи")
     return {"message": "Вихід із системи виконано, токен анульовано"}
 
 

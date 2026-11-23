@@ -17,7 +17,7 @@ from app.models import (
     User,
     UserRole,
     Vehicle,
-    SubscriptionPlan
+    SubscriptionPlan,
 )
 
 
@@ -27,7 +27,6 @@ def hash_password(plain_password: str) -> str:
 
 
 async def seed_database() -> None:
-    # Створюємо таблиці, якщо вони ще не існують
     async with engine.begin() as conn:
         await conn.execute(text("SELECT pg_advisory_xact_lock(1001)"))
         await conn.run_sync(Base.metadata.create_all)
@@ -78,7 +77,7 @@ async def seed_database() -> None:
         session.add_all([car_1, car_2])
         await session.flush()
 
-        # 3. Плани абонементів та активний абонемент водія
+        # 3. Спільні плани абонементів та активний абонемент водія
         now = datetime.now(timezone.utc)
         monthly_plan = SubscriptionPlan(
             code="monthly",
@@ -104,43 +103,81 @@ async def seed_database() -> None:
         )
         session.add(subscription)
 
-        # 4. Паркінг та 12 місць (зони A, B, C по 4 місця, як на прототипі)
-        parking_lot = ParkingLot(
+        # 4. Мережа паркінгів та їхні місця
+        lot_1 = ParkingLot(
             address="м. Київ, вул. Політехнічна, 14",
             zones="A,B,C",
             floors=2,
         )
-        session.add(parking_lot)
+        lot_2 = ParkingLot(
+            address="м. Київ, просп. Берестейський, 37 (ТРЦ Smart Plaza)",
+            zones="A,B",
+            floors=2,
+        )
+        lot_3 = ParkingLot(
+            address="м. Київ, вул. Хрещатик, 22 (Підземний паркінг)",
+            zones="A,B,C",
+            floors=1,
+        )
+        session.add_all([lot_1, lot_2, lot_3])
         await session.flush()
 
-        slots = []
-        zones_config = [("A", 1), ("B", 1), ("C", 2)]
-        for zone_name, floor_num in zones_config:
+        slots: list[ParkingSlot] = []
+
+        # Паркінг №1: 150 місць (зони A, B, C по 50 місць)
+        for zone_name, floor_num in [("A", 1), ("B", 1), ("C", 2)]:
             for num in range(1, 51):
-                status = SlotStatus.AVAILABLE
-                # Зробимо місце B2 на техобслуговуванні для наочності на карті
-                if zone_name == "B" and num == 2:
-                    status = SlotStatus.OUT_OF_SERVICE
+                slot_status = (
+                    SlotStatus.OUT_OF_SERVICE
+                    if zone_name == "B" and num == 2
+                    else SlotStatus.AVAILABLE
+                )
                 slots.append(
                     ParkingSlot(
-                        parking_lot_id=parking_lot.id,
+                        parking_lot_id=lot_1.id,
                         number=num,
-                        status=status,
+                        status=slot_status,
                         zone=zone_name,
                         floor=floor_num,
                     )
                 )
+
+        # Паркінг №2: 24 місця (зони A, B по 12 місць на 2 поверхах)
+        for zone_name, floor_num in [("A", 1), ("B", 2)]:
+            for num in range(1, 13):
+                slots.append(
+                    ParkingSlot(
+                        parking_lot_id=lot_2.id,
+                        number=num,
+                        status=SlotStatus.AVAILABLE,
+                        zone=zone_name,
+                        floor=floor_num,
+                    )
+                )
+
+        # Паркінг №3: 18 місць (зони A, B, C по 6 місць на 1 поверсі)
+        for zone_name, floor_num in [("A", 1), ("B", 1), ("C", 1)]:
+            for num in range(1, 7):
+                slots.append(
+                    ParkingSlot(
+                        parking_lot_id=lot_3.id,
+                        number=num,
+                        status=SlotStatus.AVAILABLE,
+                        zone=zone_name,
+                        floor=floor_num,
+                    )
+                )
+
         session.add_all(slots)
         await session.flush()
 
-        # 5. Тарифи
+        # 5. Спільні тарифи
         standard_tariff = Tariff(name="Стандартний денний", price_per_hour=40.0, is_default=True)
-        night_tariff = Tariff(name="Нічний пільговий", price_per_hour=20.0)
         ev_tariff = Tariff(name="Електромобіль (із зарядкою)", price_per_hour=55.0)
-        session.add_all([standard_tariff, night_tariff, ev_tariff])
+        session.add_all([standard_tariff, ev_tariff])
         await session.flush()
 
-        # 6. Завершена тестова сесія та оплата (для перевірки історії та звітів адміна)
+        # 6. Завершена тестова сесія та оплата
         demo_payment = Payment(
             amount=80.0,
             method="monobank",
@@ -152,7 +189,7 @@ async def seed_database() -> None:
 
         demo_session = ParkingSession(
             vehicle_id=car_1.id,
-            parking_slot_id=slots[0].id,  # Місце A1
+            parking_slot_id=slots[0].id,
             tariff_id=standard_tariff.id,
             payment_id=demo_payment.id,
             entry_time=now - timedelta(hours=3),
