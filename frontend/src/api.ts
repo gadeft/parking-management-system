@@ -70,6 +70,17 @@ export interface Reservation {
   qr_code_data: string;
 }
 
+export interface ReservationCheckoutResponse {
+  payment_id: number;
+  invoice_id: string;
+  slot_label: string;
+  tariff_name: string;
+  duration_hours: number;
+  amount: number;
+  status: string;
+  checkout_url: string;
+}
+
 export interface ParkingSessionItem {
   id: number;
   plate_number: string;

@@ -21,8 +21,11 @@ from app.core.logger import log_event
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models import ParkingSession, ParkingSlot, Payment, PaymentStatus, User
-from app.routers.parking import activate_subscription_after_payment
 from app.schemas import CheckoutResponse, MockPaymentConfirmRequest, PaymentStatusOut
+from app.routers.parking import (
+    activate_reservation_after_payment,
+    activate_subscription_after_payment,
+)
 
 router = APIRouter(prefix="/api/payments", tags=["Online Payments & Webhooks"])
 
@@ -98,99 +101,15 @@ async def create_monobank_invoice(amount_uah: float, invoice_id: str, destinatio
     return None
 
 
-@router.post("/session/{session_id}/checkout", response_model=CheckoutResponse)
-async def initiate_session_payment(
-    session_id: int,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    session = await db.scalar(
-        select(ParkingSession)
-        .options(
-            selectinload(ParkingSession.vehicle),
-            selectinload(ParkingSession.parking_slot),
-            selectinload(ParkingSession.tariff),
-            selectinload(ParkingSession.payment),
-        )
-        .where(ParkingSession.id == session_id)
-    )
-    if not session or not session.vehicle or session.vehicle.user_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Паркувальну сесію не знайдено")
-
-    if session.payment and session.payment.status == PaymentStatus.COMPLETED:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ця паркувальна сесія вже оплачена")
-
-    now = datetime.now(timezone.utc)
-    end_ref = session.exit_time or now
-    duration_sec = max((end_ref - session.entry_time).total_seconds(), 60)
-    billable_hours = max(1, round(duration_sec / 3600))
-    hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
-    amount = round(billable_hours * hourly_rate, 2)
-
-    invoice_id = f"ses_{session.id}_{uuid.uuid4().hex[:8]}"
-
-    if session.payment:
-        payment = session.payment
-        payment.amount = amount
-        payment.invoice_id = invoice_id
-        payment.status = PaymentStatus.PENDING
-    else:
-        payment = Payment(
-            amount=amount,
-            method="monobank",
-            status=PaymentStatus.PENDING,
-            invoice_id=invoice_id,
-        )
-        db.add(payment)
-        await db.flush()
-        session.payment_id = payment.id
-
-    await db.commit()
-    await db.refresh(payment)
-
-    mono_url = await create_monobank_invoice(
-        amount_uah=amount,
-        invoice_id=invoice_id,
-        destination=f"Оплата паркування авто {session.vehicle.plate_number} (Сесія #{session.id})",
-    )
-    checkout_url = mono_url or f"/api/payments/mock-checkout/{invoice_id}"
-
-    lot_id = session.parking_slot.parking_lot_id if session.parking_slot else None
-    await log_event(
-        "Payment-Gateway",
-        "SESSION_CHECKOUT_CREATED",
-        f"Сформовано рахунок {invoice_id} на суму {amount:.2f} грн за паркування авто {session.vehicle.plate_number} (сесія #{session.id})",
-        parking_lot_id=lot_id,
-        user_id=current_user.id,
-    )
-
-    return CheckoutResponse(
-        payment_id=payment.id,
-        invoice_id=invoice_id,
-        amount=amount,
-        status="pending",
-        checkout_url=checkout_url,
-    )
-
-
 async def _resolve_invoice_context(
     db: AsyncSession, invoice_id: str
 ) -> tuple[Optional[int], Optional[int]]:
-    """Визначає parking_lot_id та user_id за кодом рахунку (ses_... або sub_...)."""
+    """Визначає parking_lot_id та user_id за кодом рахунку (res_... або sub_...)."""
     parts = invoice_id.split("_")
-    if invoice_id.startswith("ses_") and len(parts) >= 2 and parts[1].isdigit():
-        ses = await db.scalar(
-            select(ParkingSession)
-            .options(
-                selectinload(ParkingSession.parking_slot),
-                selectinload(ParkingSession.vehicle),
-            )
-            .where(ParkingSession.id == int(parts[1]))
-        )
-        if ses:
-            lot_id = ses.parking_slot.parking_lot_id if ses.parking_slot else None
-            uid = ses.vehicle.user_id if ses.vehicle else None
-            return lot_id, uid
+    if invoice_id.startswith("res_") and len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+        slot = await db.get(ParkingSlot, int(parts[2]))
+        lot_id = slot.parking_lot_id if slot else None
+        return lot_id, int(parts[1])
 
     if invoice_id.startswith("sub_") and len(parts) >= 2 and parts[1].isdigit():
         return None, int(parts[1])
@@ -247,6 +166,8 @@ async def payment_gateway_webhook(
                 await activate_subscription_after_payment(
                     db, user_id=int(parts[1]), plan_id=int(parts[2])
                 )
+        elif our_invoice_id.startswith("res_"):
+            await activate_reservation_after_payment(db, invoice_id=our_invoice_id)
 
         await log_event(
             "Payment-Gateway",

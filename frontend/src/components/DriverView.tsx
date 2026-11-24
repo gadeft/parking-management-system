@@ -19,6 +19,7 @@ import {
   apiRequest,
   ParkingSessionItem,
   Reservation,
+  ReservationCheckoutResponse,
   Slot,
   SubscriptionPlan,
   Tariff,
@@ -106,8 +107,16 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
   useEffect(() => {
     loadAllData();
     const timer = setInterval(loadAllData, 15000);
-    return () => clearInterval(timer);
-  }, [loadAllData]);
+    const handleFocus = () => {
+      loadAllData();
+      onLotsChanged?.();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [loadAllData, onLotsChanged]);
 
   const handleCreateReservation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,20 +125,26 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
     setNotice(null);
 
     try {
-      await apiRequest('/api/parking/reservations', {
-        method: 'POST',
-        body: JSON.stringify({
-          vehicle_id: selectedVehicleId,
-          parking_slot_id: bookingSlot.id,
-          tariff_id: selectedTariffId || null,
-          start_time: new Date(startTime).toISOString(),
-          duration_hours: durationHours,
-        }),
-      });
+      const res = await apiRequest<ReservationCheckoutResponse>(
+        '/api/parking/reservations/checkout',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            vehicle_id: selectedVehicleId,
+            parking_slot_id: bookingSlot.id,
+            tariff_id: selectedTariffId || null,
+            start_time: new Date(startTime).toISOString(),
+            duration_hours: durationHours,
+          }),
+        }
+      );
+      const slotLabel = bookingSlot.label;
       setBookingSlot(null);
-      setNotice({ type: 'ok', text: `Місце ${bookingSlot.label} успішно заброньовано!` });
-      await loadAllData();
-      onLotsChanged?.();
+      window.open(res.checkout_url, '_blank');
+      setNotice({
+        type: 'ok',
+        text: `Сформовано рахунок на ${res.amount.toFixed(2)} ₴ за місце ${slotLabel}. Після оплати бронювання та QR-перепустка з’являться у списку.`,
+      });
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     } finally {
@@ -222,22 +237,6 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
       await apiRequest(`/api/parking/vehicles/${id}`, { method: 'DELETE' });
       await loadAllData();
       onLotsChanged?.();
-    } catch (err: any) {
-      setNotice({ type: 'err', text: err.message });
-    }
-  };
-
-  const handlePaySession = async (sessionId: number) => {
-    try {
-      const res = await apiRequest<{ checkout_url: string }>(
-        `/api/payments/session/${sessionId}/checkout`,
-        { method: 'POST' }
-      );
-      window.open(res.checkout_url, '_blank');
-      setNotice({
-        type: 'ok',
-        text: 'Відкрито сторінку оплати. Після підтвердження платежу оновіть статус.',
-      });
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     }
@@ -526,6 +525,17 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
                 </div>
               </div>
 
+              {(() => {
+                const activeTariff = tariffs.find((t) => t.id === selectedTariffId) || tariffs[0];
+                const totalCost = activeTariff ? activeTariff.price_per_hour * durationHours : 0;
+                return (
+                  <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between text-sm">
+                    <span className="text-slate-700 font-medium">До сплати за бронювання:</span>
+                    <span className="text-base font-bold text-blue-700">{totalCost.toFixed(2)} ₴</span>
+                  </div>
+                );
+              })()}
+
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
@@ -539,7 +549,7 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
                   disabled={loading}
                   className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold"
                 >
-                  {loading ? 'Збереження...' : 'Підтвердити'}
+                  {loading ? 'Перехід до оплати...' : 'Оплатити та забронювати'}
                 </button>
               </div>
             </form>
@@ -547,11 +557,10 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
         </div>
       )}
 
-      {/* Паркувальні сесії та онлайн-оплата із прокруткою */}
+      {/* Паркувальні сесії (оплата лише на терміналі при виїзді) */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
         <h2 className="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2">
-          <CreditCard className="w-5 h-5 text-blue-600" /> Паркувальні сесії та оплата (
-          {sessions.length})
+          <CreditCard className="w-5 h-5 text-blue-600" /> Мої паркувальні сесії ({sessions.length})
         </h2>
         {sessions.length === 0 ? (
           <p className="text-sm text-slate-500">У вас ще немає зафіксованих паркувальних сесій.</p>
@@ -581,32 +590,22 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
                     </div>
                   )}
                   <div className="text-xs text-slate-500 mt-1">
-                    Тариф: {s.tariff_name} • Тривалість: {s.duration_minutes} хв • В'їзд:{' '}
+                    Тариф: {s.tariff_name} • Тривалість: {s.duration_minutes} хв • В’їзд:{' '}
                     {new Date(s.entry_time).toLocaleString('uk-UA')}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <div className="text-right">
-                    <div className="text-base font-bold text-slate-900">
-                      {s.calculated_amount.toFixed(2)} ₴
-                    </div>
-                    <div
-                      className={`text-xs font-medium ${
-                        s.is_paid ? 'text-emerald-600' : 'text-amber-600'
-                      }`}
-                    >
-                      {s.is_paid ? 'Оплачено' : 'Очікує оплати'}
-                    </div>
+                <div className="text-right">
+                  <div className="text-base font-bold text-slate-900">
+                    {s.calculated_amount.toFixed(2)} ₴
                   </div>
-                  {!s.is_paid && (
-                    <button
-                      onClick={() => handlePaySession(s.id)}
-                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl"
-                    >
-                      Оплатити
-                    </button>
-                  )}
+                  <div
+                    className={`text-xs font-medium ${
+                      s.is_paid ? 'text-emerald-600' : 'text-amber-600'
+                    }`}
+                  >
+                    {s.is_paid ? 'Оплачено' : 'Оплата при виїзді'}
+                  </div>
                 </div>
               </div>
             ))}

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 import uuid
+import math
 import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -9,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.logger import log_event
-from app.core.redis_client import get_cached_slots, invalidate_slots_cache, set_cached_slots
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models import (
@@ -28,18 +28,27 @@ from app.models import (
 )
 from app.schemas import (
     ParkingLotOut,
+    ReservationCheckoutResponse,
     ReservationCreate,
     ReservationOut,
     SessionOut,
     SlotOut,
-    SubscriptionOut,
-    TariffOut,
-    VehicleCreate,
-    VehicleOut,
     SubscriptionCheckoutRequest,
     SubscriptionCheckoutResponse,
+    SubscriptionOut,
     SubscriptionPlanOut,
+    TariffOut,
+    VehicleCreate,
     VehicleLookupOut,
+    VehicleOut,
+)
+from app.core.redis_client import (
+    delete_pending_reservation,
+    get_cached_slots,
+    get_pending_reservation,
+    invalidate_slots_cache,
+    set_cached_slots,
+    set_pending_reservation,
 )
 
 
@@ -60,6 +69,82 @@ CYRILLIC_TO_LATIN_PLATE = str.maketrans({
 
 
 router = APIRouter(prefix="/api/parking", tags=["Driver Parking Operations"])
+
+
+async def activate_reservation_after_payment(
+    db: AsyncSession, invoice_id: str
+) -> Optional[Reservation]:
+    """Створює бронювання та резервує місце лише після підтвердження оплати."""
+    pending = await get_pending_reservation(invoice_id)
+    if not pending:
+        await log_event(
+            "Reservation-Service",
+            "RESERVATION_CHECKOUT_EXPIRED",
+            f"Не знайдено даних очікуваного бронювання для рахунку {invoice_id}",
+            is_error=True,
+        )
+        return None
+
+    await sync_expired_reservations(db)
+
+    user_id = int(pending["user_id"])
+    vehicle_id = int(pending["vehicle_id"])
+    slot_id = int(pending["parking_slot_id"])
+    tariff_id = int(pending["tariff_id"])
+    start = datetime.fromisoformat(pending["start_time"])
+    end = datetime.fromisoformat(pending["end_time"])
+    duration_hours = int(pending["duration_hours"])
+
+    slot = await db.get(ParkingSlot, slot_id)
+    vehicle = await db.get(Vehicle, vehicle_id)
+    tariff = await db.get(Tariff, tariff_id)
+
+    if not slot or not vehicle:
+        await delete_pending_reservation(invoice_id)
+        return None
+
+    slot_label = f"{slot.zone}{slot.number}"
+    if slot.status != SlotStatus.AVAILABLE:
+        await delete_pending_reservation(invoice_id)
+        await log_event(
+            "Reservation-Service",
+            "RESERVATION_SLOT_TAKEN_AFTER_PAYMENT",
+            f"Місце {slot_label} вже зайняте на момент підтвердження оплати {invoice_id} (авто {vehicle.plate_number})",
+            is_error=True,
+            parking_lot_id=slot.parking_lot_id,
+            user_id=user_id,
+        )
+        return None
+
+    lot = await db.get(ParkingLot, slot.parking_lot_id)
+
+    reservation = Reservation(
+        user_id=user_id,
+        vehicle_id=vehicle.id,
+        parking_slot_id=slot.id,
+        tariff_id=tariff.id if tariff else None,
+        start_time=start,
+        end_time=end,
+        status="active",
+    )
+    slot.status = SlotStatus.RESERVED
+
+    db.add(reservation)
+    await db.commit()
+    await db.refresh(reservation)
+    await delete_pending_reservation(invoice_id)
+    await invalidate_slots_cache()
+
+    lot_hint = f" ({lot.address})" if lot else ""
+    tariff_name = tariff.name if tariff else "Стандартний"
+    await log_event(
+        "Reservation-Service",
+        "RESERVATION_CREATED",
+        f"Оплачено та оформлено бронювання #{reservation.id}: авто {vehicle.plate_number}, місце {slot_label}{lot_hint}, на {duration_hours} год (тариф «{tariff_name}»)",
+        parking_lot_id=slot.parking_lot_id,
+        user_id=user_id,
+    )
+    return reservation
 
 
 async def get_default_tariff(db: AsyncSession) -> Tariff:
@@ -542,8 +627,12 @@ async def activate_subscription_after_payment(
 
 
 # --- Бронювання місць ---
-@router.post("/reservations", response_model=ReservationOut, status_code=status.HTTP_201_CREATED)
-async def create_reservation(
+@router.post(
+    "/reservations/checkout",
+    response_model=ReservationCheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def initiate_reservation_payment(
     data: ReservationCreate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -564,7 +653,10 @@ async def create_reservation(
 
     slot = await db.get(ParkingSlot, data.parking_slot_id)
     if not slot:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Паркувальне місце не знайдено")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Паркувальне місце не знайдено",
+        )
     if slot.status != SlotStatus.AVAILABLE:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -574,7 +666,10 @@ async def create_reservation(
     if data.tariff_id is not None:
         tariff = await db.get(Tariff, data.tariff_id)
         if not tariff:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Обраний тариф не знайдено")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Обраний тариф не знайдено",
+            )
     else:
         tariff = await get_default_tariff(db)
 
@@ -586,48 +681,60 @@ async def create_reservation(
             detail="Час завершення бронювання не може бути в минулому",
         )
 
-    lot = await db.get(ParkingLot, slot.parking_lot_id)
-
-    reservation = Reservation(
-        user_id=current_user.id,
-        vehicle_id=vehicle.id,
-        parking_slot_id=slot.id,
-        tariff_id=tariff.id,
-        start_time=start,
-        end_time=end,
-        status="active",
-    )
-    slot.status = SlotStatus.RESERVED
-
-    db.add(reservation)
-    await db.commit()
-    await db.refresh(reservation)
-    await invalidate_slots_cache()
-
+    amount = round(tariff.price_per_hour * data.duration_hours, 2)
+    invoice_id = f"res_{current_user.id}_{slot.id}_{uuid.uuid4().hex[:8]}"
     slot_label = f"{slot.zone}{slot.number}"
-    lot_hint = f" ({lot.address})" if lot else ""
+
+    payment = Payment(
+        amount=amount,
+        method="monobank",
+        status=PaymentStatus.PENDING,
+        invoice_id=invoice_id,
+    )
+    db.add(payment)
+    await db.commit()
+    await db.refresh(payment)
+
+    await set_pending_reservation(
+        invoice_id,
+        {
+            "user_id": current_user.id,
+            "vehicle_id": vehicle.id,
+            "parking_slot_id": slot.id,
+            "tariff_id": tariff.id,
+            "start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+            "duration_hours": data.duration_hours,
+        },
+        ttl=3600,
+    )
+
+    from app.routers.payments import create_monobank_invoice
+
+    mono_url = await create_monobank_invoice(
+        amount_uah=amount,
+        invoice_id=invoice_id,
+        destination=f"Бронювання місця {slot_label} на {data.duration_hours} год (авто {vehicle.plate_number})",
+    )
+    checkout_url = mono_url or f"/api/payments/mock-checkout/{invoice_id}"
+
     await log_event(
-        "Reservation-Service",
-        "RESERVATION_CREATED",
-        f"Оформлено бронювання #{reservation.id}: авто {vehicle.plate_number}, місце {slot_label}{lot_hint}, на {data.duration_hours} год (тариф «{tariff.name}»)",
+        "Payment-Gateway",
+        "RESERVATION_CHECKOUT_CREATED",
+        f"Сформовано рахунок {invoice_id} на бронювання місця {slot_label} ({amount:.2f} грн) для {vehicle.plate_number}",
         parking_lot_id=slot.parking_lot_id,
         user_id=current_user.id,
     )
 
-    return ReservationOut(
-        id=reservation.id,
-        vehicle_id=vehicle.id,
-        plate_number=vehicle.plate_number,
-        parking_lot_id=slot.parking_lot_id,
-        parking_lot_address=lot.address if lot else None,
-        parking_slot_id=slot.id,
+    return ReservationCheckoutResponse(
+        payment_id=payment.id,
+        invoice_id=invoice_id,
         slot_label=slot_label,
-        tariff_id=tariff.id,
         tariff_name=tariff.name,
-        start_time=reservation.start_time,
-        end_time=reservation.end_time,
-        status=reservation.status,
-        qr_code_data=f"PARK-RES-{reservation.id}-USER-{current_user.id}-SLOT-{slot_label}",
+        duration_hours=data.duration_hours,
+        amount=amount,
+        status="pending",
+        checkout_url=checkout_url,
     )
 
 
@@ -709,6 +816,95 @@ async def cancel_reservation(
 
 
 # --- Паркувальні сесії та історія ---
+async def find_session_reservation(
+    db: AsyncSession, session: ParkingSession
+) -> Optional[Reservation]:
+    """Знаходить оплачене бронювання, за яким автомобіль заїхав у межах цієї сесії."""
+    if session.vehicle_id is None:
+        return None
+
+    reservation = await db.scalar(
+        select(Reservation)
+        .where(
+            and_(
+                Reservation.vehicle_id == session.vehicle_id,
+                Reservation.parking_slot_id == session.parking_slot_id,
+                Reservation.status == "completed",
+                Reservation.end_time >= session.entry_time,
+            )
+        )
+        .order_by(Reservation.end_time.desc(), Reservation.id.desc())
+        .limit(1)
+    )
+    if not reservation:
+        return None
+
+    # Переконуємося, що це бронювання ще не було використане для попередньої сесії цього авто
+    earlier_session = await db.scalar(
+        select(ParkingSession.id)
+        .where(
+            and_(
+                ParkingSession.vehicle_id == session.vehicle_id,
+                ParkingSession.parking_slot_id == session.parking_slot_id,
+                ParkingSession.id < session.id,
+                ParkingSession.entry_time >= reservation.start_time - timedelta(hours=2),
+            )
+        )
+        .limit(1)
+    )
+    if earlier_session is not None:
+        return None
+
+    return reservation
+
+
+async def calculate_session_billing(
+    db: AsyncSession,
+    session: ParkingSession,
+    ref_time: Optional[datetime] = None,
+) -> tuple[float, int, Optional[Reservation]]:
+    """
+    Розраховує суму до сплати за сесію з урахуванням оплаченого бронювання.
+    Повертає (amount_due, billable_hours, matched_reservation).
+    """
+    end_ref = session.exit_time or ref_time or datetime.now(timezone.utc)
+    hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
+    reservation = await find_session_reservation(db, session)
+
+    if reservation:
+        res_start = (
+            reservation.start_time
+            if reservation.start_time.tzinfo
+            else reservation.start_time.replace(tzinfo=timezone.utc)
+        )
+        res_end = (
+            reservation.end_time
+            if reservation.end_time.tzinfo
+            else reservation.end_time.replace(tzinfo=timezone.utc)
+        )
+        entry_dt = (
+            session.entry_time
+            if session.entry_time.tzinfo
+            else session.entry_time.replace(tzinfo=timezone.utc)
+        )
+
+        # Допускаємо до 15 хв раннього заїзду без доплати; час після res_end тарифікується погодинно
+        overstay_after_sec = max((end_ref - res_end).total_seconds(), 0)
+        early_before_sec = max((res_start - entry_dt).total_seconds() - 900, 0)
+        extra_sec = overstay_after_sec + early_before_sec
+
+        if extra_sec <= 0:
+            return 0.0, 0, reservation
+
+        extra_hours = max(1, math.ceil(extra_sec / 3600))
+        return round(extra_hours * hourly_rate, 2), extra_hours, reservation
+
+    duration_sec = max((end_ref - session.entry_time).total_seconds(), 60)
+    billable_hours = max(1, math.ceil(duration_sec / 3600))
+    return round(billable_hours * hourly_rate, 2), billable_hours, None
+
+
+@router.get("/sessions", response_model=List[SessionOut])
 @router.get("/sessions", response_model=List[SessionOut])
 async def get_my_sessions(
     current_user: User = Depends(get_current_user),
@@ -740,14 +936,14 @@ async def get_my_sessions(
         end_ref = s.exit_time or now
         duration_sec = max((end_ref - s.entry_time).total_seconds(), 60)
         duration_min = int(duration_sec // 60)
-        billable_hours = max(1, round(duration_sec / 3600))
-        hourly_rate = s.tariff.price_per_hour if s.tariff else 40.0
-        is_paid = bool(s.payment and s.payment.status == PaymentStatus.COMPLETED)
-        calculated_amount = (
-            float(s.payment.amount)
-            if is_paid
-            else round(billable_hours * hourly_rate, 2)
-        )
+
+        if s.payment and s.payment.status == PaymentStatus.COMPLETED:
+            is_paid = True
+            calculated_amount = float(s.payment.amount)
+        else:
+            amount_due, _, reservation = await calculate_session_billing(db, s, now)
+            is_paid = bool(reservation is not None and amount_due == 0.0)
+            calculated_amount = amount_due
 
         result.append(
             SessionOut(

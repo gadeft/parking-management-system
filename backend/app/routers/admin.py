@@ -35,7 +35,7 @@ from app.schemas import (
     AdminStatsOut,
     ActiveReservationAdminOut,
 )
-from app.routers.parking import sync_expired_reservations
+from app.routers.parking import calculate_session_billing, sync_expired_reservations
 
 router = APIRouter(prefix="/api/admin", tags=["Admin Panel & Analytics"])
 
@@ -158,9 +158,16 @@ async def get_active_parking_sessions(
         duration_minutes = int(duration_sec // 60)
         billable_hours = max(1, round(max(duration_sec, 60) / 3600))
         hourly_rate = s.tariff.price_per_hour if s.tariff else 40.0
-        current_amount = round(billable_hours * hourly_rate, 2)
+        duration_sec = max((now - s.entry_time).total_seconds(), 0)
+        duration_minutes = int(duration_sec // 60)
 
-        is_paid = bool(s.payment and s.payment.status == PaymentStatus.COMPLETED)
+        if s.payment and s.payment.status == PaymentStatus.COMPLETED:
+            is_paid = True
+            current_amount = float(s.payment.amount)
+        else:
+            amount_due, _, reservation = await calculate_session_billing(db, s, now)
+            is_paid = bool(reservation is not None and amount_due == 0.0)
+            current_amount = amount_due
         is_guest = s.vehicle is None or s.vehicle.user_id is None
 
         if s.vehicle and s.vehicle.owner:

@@ -25,7 +25,11 @@ from app.models import (
     User,
     Vehicle,
 )
-from app.routers.parking import get_default_tariff, sync_expired_reservations
+from app.routers.parking import (
+    calculate_session_billing,
+    get_default_tariff,
+    sync_expired_reservations,
+)
 from app.schemas import GateScanRequest, GateQrRequest, ExitTerminalPayRequest
 
 router = APIRouter(prefix="/api/gate", tags=["Gate Terminal & ANPR Simulator"])
@@ -466,14 +470,57 @@ async def simulate_vehicle_exit(
 
     hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
     tariff_name = session.tariff.name if session.tariff else "Стандартний"
-    duration_sec = max((now - session.entry_time).total_seconds(), 60)
-    billable_hours = max(1, math.ceil(duration_sec / 3600))
-    amount = round(billable_hours * hourly_rate, 2)
+    amount, billable_hours, reservation = await calculate_session_billing(db, session, now)
+
+    if reservation is not None and amount == 0.0:
+        res_payment = Payment(
+            amount=0.0,
+            method="reservation",
+            status=PaymentStatus.COMPLETED,
+        )
+        db.add(res_payment)
+        await db.flush()
+
+        session.payment_id = res_payment.id
+        session.exit_time = now
+        session.parking_slot.status = SlotStatus.AVAILABLE
+        await db.commit()
+        await invalidate_slots_cache()
+        await log_event(
+            "Barrier-Exit-01",
+            "BARRIER_OPENED",
+            f"Виїзд дозволено за оплаченим бронюванням #{reservation.id}: {plate}",
+            parking_lot_id=lot_id,
+            user_id=vehicle.user_id,
+        )
+        return {
+            "action": "OPEN_EXIT_BARRIER",
+            "session_id": session.id,
+            "plate_number": plate,
+            "payment_status": "covered_by_reservation",
+            "message": "Виїзд дозволено за оплаченим бронюванням. Щасливої дороги!",
+        }
+
+    if reservation is not None:
+        log_msg = (
+            f"Виїзд заблоковано для {plate}: перевищено час бронювання #{reservation.id} "
+            f"на {billable_hours} год, доплата {amount:.2f} грн (тариф «{tariff_name}»)"
+        )
+        user_msg = (
+            f"Виїзд заблоковано. Час бронювання вичерпано — сплатіть {amount:.2f} грн "
+            f"за {billable_hours} додатк. год на терміналі виїзду."
+        )
+    else:
+        log_msg = (
+            f"Виїзд заблоковано для {plate}: очікується оплата {amount:.2f} грн "
+            f"(тариф «{tariff_name}»)"
+        )
+        user_msg = f"Виїзд заблоковано. Сплатіть {amount:.2f} грн на терміналі виїзду."
 
     await log_event(
         "Barrier-Exit-01",
         "EXIT_BLOCKED_UNPAID",
-        f"Виїзд заблоковано для {plate}: очікується оплата {amount:.2f} грн (тариф «{tariff_name}»)",
+        log_msg,
         is_error=True,
         parking_lot_id=lot_id,
         user_id=vehicle.user_id,
@@ -486,7 +533,7 @@ async def simulate_vehicle_exit(
         "tariff": tariff_name,
         "amount_due": amount,
         "billable_hours": billable_hours,
-        "message": f"Виїзд заблоковано. Сплатіть {amount:.2f} грн на терміналі виїзду або в застосунку.",
+        "message": user_msg,
     }
 
 
@@ -515,10 +562,7 @@ async def pay_at_exit_terminal(
             detail="Активну паркувальну сесію для оплати не знайдено",
         )
 
-    hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
-    duration_sec = max((now - session.entry_time).total_seconds(), 60)
-    billable_hours = max(1, round(duration_sec / 3600))
-    amount = round(billable_hours * hourly_rate, 2)
+    amount, billable_hours, reservation = await calculate_session_billing(db, session, now)
 
     invoice_id = f"term_{session.id}_{uuid.uuid4().hex[:8]}"
     if session.payment:
@@ -544,10 +588,15 @@ async def pay_at_exit_terminal(
     await invalidate_slots_cache()
 
     plate = session.vehicle.plate_number if session.vehicle else "Невідомо"
+    overstay_note = (
+        f" (доплата за {billable_hours} год понад бронювання #{reservation.id})"
+        if reservation
+        else ""
+    )
     await log_event(
         "POS-Terminal-Exit-01",
         "TERMINAL_PAYMENT_BARRIER_OPENED",
-        f"Оплачено {amount:.2f} грн на терміналі виїзду для {plate}. Шлагбаум відкрито.",
+        f"Оплачено {amount:.2f} грн на терміналі виїзду для {plate}{overstay_note}. Шлагбаум відкрито.",
         parking_lot_id=session.parking_slot.parking_lot_id,
         user_id=session.vehicle.user_id if session.vehicle else None,
     )

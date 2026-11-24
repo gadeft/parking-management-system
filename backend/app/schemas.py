@@ -181,6 +181,17 @@ class ReservationOut(BaseModel):
     qr_code_data: str
 
 
+class ReservationCheckoutResponse(BaseModel):
+    payment_id: int
+    invoice_id: str
+    slot_label: str
+    tariff_name: str
+    duration_hours: int
+    amount: float
+    status: str
+    checkout_url: str
+
+
 # --- КПП (В'їзд / Виїзд) та Сесії ---
 class GateScanRequest(BaseModel):
     plate_number: str = Field(..., min_length=4, max_length=15)

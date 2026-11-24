@@ -10,6 +10,26 @@ redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
 
 SLOTS_CACHE_PREFIX = "parking:slots_map"
 EVENTS_LOG_KEY = "parking:device_events"
+PENDING_RESERVATION_PREFIX = "parking:pending_reservation"
+
+
+async def set_pending_reservation(
+    invoice_id: str, payload: dict[str, Any], ttl: int = 3600
+) -> None:
+    await redis_client.set(
+        f"{PENDING_RESERVATION_PREFIX}:{invoice_id}",
+        json.dumps(payload),
+        ex=ttl,
+    )
+
+
+async def get_pending_reservation(invoice_id: str) -> Optional[dict[str, Any]]:
+    raw = await redis_client.get(f"{PENDING_RESERVATION_PREFIX}:{invoice_id}")
+    return json.loads(raw) if raw else None
+
+
+async def delete_pending_reservation(invoice_id: str) -> None:
+    await redis_client.delete(f"{PENDING_RESERVATION_PREFIX}:{invoice_id}")
 
 
 def _slots_cache_key(parking_lot_id: Optional[int] = None) -> str:
