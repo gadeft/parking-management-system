@@ -78,7 +78,7 @@ export interface ReservationCheckoutResponse {
   duration_hours: number;
   amount: number;
   status: string;
-  checkout_url: string;
+  checkout_url: string | null;
 }
 
 export interface ParkingSessionItem {

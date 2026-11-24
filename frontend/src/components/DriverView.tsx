@@ -55,7 +55,7 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
   });
   const [durationHours, setDurationHours] = useState<number>(2);
 
-  // Форма додавання авто (пошук за номером через Polis.ua)
+  // Форма додавання авто (пошук за номером у Єдиному реєстрі ТЗ)
   const [plate, setPlate] = useState('');
   const [brand, setBrand] = useState('');
   const [model, setModel] = useState('');
@@ -68,7 +68,9 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
   const loadAllData = useCallback(async () => {
     try {
       const slotsQuery =
-        selectedLotId !== null ? `/api/parking/slots?parking_lot_id=${selectedLotId}` : '/api/parking/slots';
+        selectedLotId !== null
+          ? `/api/parking/slots?parking_lot_id=${selectedLotId}`
+          : '/api/parking/slots';
 
       const [slotsData, tariffsData, vehiclesData, resData, sesData, plansData, subData] =
         await Promise.all([
@@ -140,11 +142,21 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
       );
       const slotLabel = bookingSlot.label;
       setBookingSlot(null);
-      window.open(res.checkout_url, '_blank');
-      setNotice({
-        type: 'ok',
-        text: `Сформовано рахунок на ${res.amount.toFixed(2)} ₴ за місце ${slotLabel}. Після оплати бронювання та QR-перепустка з’являться у списку.`,
-      });
+
+      if (res.status === 'completed' || !res.checkout_url) {
+        setNotice({
+          type: 'ok',
+          text: `Місце ${slotLabel} успішно заброньовано безкоштовно за активним абонементом!`,
+        });
+        await loadAllData();
+        onLotsChanged?.();
+      } else {
+        window.open(res.checkout_url, '_blank');
+        setNotice({
+          type: 'ok',
+          text: `Сформовано рахунок на ${res.amount.toFixed(2)} ₴ за місце ${slotLabel}. Після оплати бронювання та QR-перепустка з’являться у списку.`,
+        });
+      }
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     } finally {
@@ -190,12 +202,12 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
         setCarType(res.type || 'sedan');
         setNotice({
           type: 'ok',
-          text: `Знайдено на Polis.ua: ${res.brand} ${res.model}${res.year ? ` (${res.year} р.)` : ''}`,
+          text: `Знайдено в Єдиному реєстрі ТЗ: ${res.brand} ${res.model}${res.year ? ` (${res.year} р.)` : ''}`,
         });
       } else {
         setNotice({
           type: 'err',
-          text: res.message || 'Авто не знайдено на Polis.ua. Введіть марку та модель вручну.',
+          text: res.message || 'Авто не знайдено в Єдиному реєстрі ТЗ. Введіть марку та модель вручну.',
         });
       }
     } catch (err: any) {
@@ -526,32 +538,62 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
               </div>
 
               {(() => {
-                const activeTariff = tariffs.find((t) => t.id === selectedTariffId) || tariffs[0];
-                const totalCost = activeTariff ? activeTariff.price_per_hour * durationHours : 0;
+                const activeSub = subscribed.find(
+                  (s) => new Date(s.valid_until) > new Date()
+                );
+                const activeTariff =
+                  tariffs.find((t) => t.id === selectedTariffId) || tariffs[0];
+                const totalCost = activeTariff
+                  ? activeTariff.price_per_hour * durationHours
+                  : 0;
+
                 return (
-                  <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between text-sm">
-                    <span className="text-slate-700 font-medium">До сплати за бронювання:</span>
-                    <span className="text-base font-bold text-blue-700">{totalCost.toFixed(2)} ₴</span>
-                  </div>
+                  <>
+                    {activeSub ? (
+                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between text-sm">
+                        <span className="text-emerald-900 font-medium">
+                          Абонемент «{activeSub.plan_name}»:
+                        </span>
+                        <span className="text-base font-bold text-emerald-700">
+                          0.00 ₴ (Безкоштовно)
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between text-sm">
+                        <span className="text-slate-700 font-medium">
+                          До сплати за бронювання:
+                        </span>
+                        <span className="text-base font-bold text-blue-700">
+                          {totalCost.toFixed(2)} ₴
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex gap-3 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setBookingSlot(null)}
+                        className="flex-1 py-2 border border-slate-300 rounded-xl font-medium text-slate-700"
+                      >
+                        Скасувати
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold"
+                      >
+                        {loading
+                          ? activeSub
+                            ? 'Бронювання...'
+                            : 'Перехід до оплати...'
+                          : activeSub
+                          ? 'Забронювати безкоштовно'
+                          : 'Оплатити та забронювати'}
+                      </button>
+                    </div>
+                  </>
                 );
               })()}
-
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setBookingSlot(null)}
-                  className="flex-1 py-2 border border-slate-300 rounded-xl font-medium text-slate-700"
-                >
-                  Скасувати
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold"
-                >
-                  {loading ? 'Перехід до оплати...' : 'Оплатити та забронювати'}
-                </button>
-              </div>
             </form>
           </div>
         </div>
@@ -739,7 +781,7 @@ export const DriverView: React.FC<DriverViewProps> = ({ selectedLotId, onLotsCha
                 className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition disabled:opacity-50"
               >
                 <Search className="w-3.5 h-3.5" />
-                {lookingUpPlate ? 'Пошук...' : 'Знайти (Polis.ua)'}
+                {lookingUpPlate ? 'Пошук...' : 'Знайти в реєстрі'}
               </button>
             </div>
 

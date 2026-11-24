@@ -189,7 +189,7 @@ class ReservationCheckoutResponse(BaseModel):
     duration_hours: int
     amount: float
     status: str
-    checkout_url: str
+    checkout_url: Optional[str] = None
 
 
 # --- КПП (В'їзд / Виїзд) та Сесії ---

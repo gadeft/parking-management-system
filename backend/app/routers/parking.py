@@ -3,6 +3,7 @@ from typing import List, Optional
 import uuid
 import math
 import httpx
+import os
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import and_, select, update
@@ -71,6 +72,9 @@ CYRILLIC_TO_LATIN_PLATE = str.maketrans({
 router = APIRouter(prefix="/api/parking", tags=["Driver Parking Operations"])
 
 
+AVTOREYESTR_TOKEN = os.getenv("AVTOREYESTR_TOKEN", "").strip()
+
+
 async def activate_reservation_after_payment(
     db: AsyncSession, invoice_id: str
 ) -> Optional[Reservation]:
@@ -110,6 +114,20 @@ async def activate_reservation_after_payment(
             "Reservation-Service",
             "RESERVATION_SLOT_TAKEN_AFTER_PAYMENT",
             f"Місце {slot_label} вже зайняте на момент підтвердження оплати {invoice_id} (авто {vehicle.plate_number})",
+            is_error=True,
+            parking_lot_id=slot.parking_lot_id,
+            user_id=user_id,
+        )
+        return None
+
+    now = datetime.now(timezone.utc)
+    conflict_res = await find_vehicle_overlapping_reservation(db, vehicle.id, start, end, now)
+    if conflict_res:
+        await delete_pending_reservation(invoice_id)
+        await log_event(
+            "Reservation-Service",
+            "RESERVATION_VEHICLE_CONFLICT_AFTER_PAYMENT",
+            f"Для авто {vehicle.plate_number} уже існує активне бронювання #{conflict_res.id} на цей час (рахунок {invoice_id})",
             is_error=True,
             parking_lot_id=slot.parking_lot_id,
             user_id=user_id,
@@ -278,10 +296,14 @@ def normalize_plate_number(raw_plate: str) -> str:
 
 
 def detect_vehicle_type(raw_data: dict, model_name: str) -> str:
-    fuel = str(raw_data.get("fuelType") or raw_data.get("fuel") or "").lower()
-    if "electro" in fuel or "електр" in fuel or "ev" in fuel:
+    fuel = str(raw_data.get("fuel") or raw_data.get("fuelType") or "").lower()
+    # Чистий електромобіль (відрізняємо від гібридів на кшталт «БЕНЗИН, ГАЗ АБО ЕЛЕКТРО»)
+    if ("electro" in fuel or "електро" in fuel) and not any(
+        x in fuel for x in ("бензин", "дизель", "газ")
+    ):
         return "electric"
 
+    body = str(raw_data.get("body") or "").lower()
     category = str(raw_data.get("vehicleType") or raw_data.get("category") or "").upper()
     model_lower = model_name.lower()
     suv_keywords = (
@@ -289,71 +311,104 @@ def detect_vehicle_type(raw_data: dict, model_name: str) -> str:
         "tiguan", "touareg", "kodiaq", "karoq", "duster", "cr-v",
         "cx-5", "prado", "cayenne",
     )
-    if category in {"B2", "SUV"} or any(kw in model_lower for kw in suv_keywords):
+    if (
+        "кросовер" in body
+        or "позашляховик" in body
+        or "suv" in body
+        or category in {"B2", "SUV"}
+        or any(kw in model_lower for kw in suv_keywords)
+    ):
         return "suv"
 
     return "sedan"
 
 
-async def fetch_vehicle_from_polis_ua(plate_number: str) -> VehicleLookupOut:
-    """Отримує марку, модель та тип автомобіля за державним номером із сервісу Polis.ua."""
+async def fetch_vehicle_from_registry(plate_number: str) -> VehicleLookupOut:
+    """Отримує марку, модель, рік та тип ТЗ за держномером із Єдиного реєстру ТЗ."""
     plate = normalize_plate_number(plate_number)
-    endpoints = [
-        f"https://polis.ua/api/v1/transport/number/{plate}",
-        f"https://polis.ua/service/api/v1/transport/number/{plate}",
-    ]
+
+    if not AVTOREYESTR_TOKEN:
+        return VehicleLookupOut(
+            found=False,
+            plate_number=plate,
+            message="Не налаштовано токен AVTOREYESTR_TOKEN. Введіть марку та модель вручну.",
+        )
+
+    auth_header = (
+        AVTOREYESTR_TOKEN
+        if AVTOREYESTR_TOKEN.startswith("ApiKey ")
+        else f"ApiKey {AVTOREYESTR_TOKEN}"
+    )
+
+    url = f"https://api.avtoreyestr.com/partner/v1/vehicles/search-by-number/{plate}"
     headers = {
+        "Authorization": auth_header,
+        "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Origin": "https://polis.ua",
-        "Referer": "https://polis.ua/",
     }
 
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            for url in endpoints:
-                response = await client.get(url, headers=headers)
-                if response.status_code != 200:
-                    continue
+            response = await client.get(url, headers=headers)
 
-                payload = response.json()
-                item = payload[0] if isinstance(payload, list) and payload else payload
-                if not isinstance(item, dict):
-                    continue
+            if response.status_code == 404:
+                return VehicleLookupOut(
+                    found=False,
+                    plate_number=plate,
+                    message="Автомобіль із таким номером не знайдено в Єдиному реєстрі ТЗ. Вкажіть марку та модель вручну.",
+                )
 
-                raw_brand = item.get("brand") or item.get("make") or item.get("mark") or item.get("brandName")
-                if isinstance(raw_brand, dict):
-                    raw_brand = raw_brand.get("name") or raw_brand.get("title")
+            if response.status_code in {401, 403}:
+                return VehicleLookupOut(
+                    found=False,
+                    plate_number=plate,
+                    message="Помилка авторизації в сервісі Єдиного реєстру ТЗ. Введіть марку та модель вручну.",
+                )
 
-                raw_model = item.get("model") or item.get("modelName")
-                if isinstance(raw_model, dict):
-                    raw_model = raw_model.get("name") or raw_model.get("title")
+            if response.status_code != 200:
+                return VehicleLookupOut(
+                    found=False,
+                    plate_number=plate,
+                    message="Сервіс Єдиного реєстру ТЗ тимчасово недоступний. Введіть марку та модель вручну.",
+                )
 
-                if raw_brand and raw_model:
-                    brand_str = str(raw_brand).strip().title()
-                    model_str = str(raw_model).strip().title()
-                    year_val = item.get("year") or item.get("prodYear")
-                    v_type = detect_vehicle_type(item, model_str)
+            payload = response.json()
+            item = payload[0] if isinstance(payload, list) and payload else payload
+            if not isinstance(item, dict):
+                return VehicleLookupOut(
+                    found=False,
+                    plate_number=plate,
+                    message="Некоректна відповідь від Єдиного реєстру ТЗ. Введіть дані вручну.",
+                )
 
-                    return VehicleLookupOut(
-                        found=True,
-                        plate_number=plate,
-                        brand=brand_str,
-                        model=model_str,
-                        type=v_type,
-                        year=int(year_val) if str(year_val).isdigit() else None,
-                    )
-    except Exception:
+            raw_brand = item.get("brand")
+            raw_model = item.get("model")
+
+            if raw_brand and raw_model:
+                brand_str = str(raw_brand).strip().title()
+                model_str = str(raw_model).strip().title()
+                year_val = item.get("make_year") or item.get("year")
+                v_type = detect_vehicle_type(item, model_str)
+
+                return VehicleLookupOut(
+                    found=True,
+                    plate_number=plate,
+                    brand=brand_str,
+                    model=model_str,
+                    type=v_type,
+                    year=int(year_val) if str(year_val).isdigit() else None,
+                )
+    except httpx.HTTPError:
         return VehicleLookupOut(
             found=False,
             plate_number=plate,
-            message="Сервіс Polis.ua тимчасово недоступний. Введіть марку та модель вручну.",
+            message="Сервіс Єдиного реєстру ТЗ тимчасово недоступний. Введіть марку та модель вручну.",
         )
 
     return VehicleLookupOut(
         found=False,
         plate_number=plate,
-        message="Автомобіль із таким номером не знайдено в базі Polis.ua. Вкажіть марку та модель вручну.",
+        message="Автомобіль із таким номером не знайдено в Єдиному реєстрі ТЗ. Вкажіть марку та модель вручну.",
     )
 
 
@@ -362,8 +417,8 @@ async def lookup_vehicle_by_plate(
     plate_number: str,
     _: User = Depends(get_current_user),
 ):
-    """Пошук характеристик автомобіля на Polis.ua за державним номером."""
-    return await fetch_vehicle_from_polis_ua(plate_number)
+    """Пошук характеристик автомобіля в Єдиному реєстрі ТЗ за державним номером."""
+    return await fetch_vehicle_from_registry(plate_number)
 
 
 @router.post("/vehicles", response_model=VehicleOut, status_code=status.HTTP_201_CREATED)
@@ -378,11 +433,11 @@ async def add_vehicle(
     car_type = (data.type or "sedan").strip() or "sedan"
 
     if not brand or not model:
-        lookup = await fetch_vehicle_from_polis_ua(plate)
+        lookup = await fetch_vehicle_from_registry(plate)
         if not lookup.found or not lookup.brand or not lookup.model:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=lookup.message or "Не вдалося знайти авто на Polis.ua. Введіть марку та модель вручну.",
+                detail=lookup.message or "Не вдалося знайти авто в Єдиному реєстрі ТЗ. Введіть марку та модель вручну.",
             )
         brand = lookup.brand
         model = lookup.model
@@ -627,6 +682,49 @@ async def activate_subscription_after_payment(
 
 
 # --- Бронювання місць ---
+async def get_active_user_subscription(
+    db: AsyncSession, user_id: int, now: datetime
+) -> Optional[Subscription]:
+    """Повертає чинний абонемент користувача, якщо він активний."""
+    return await db.scalar(
+        select(Subscription)
+        .options(selectinload(Subscription.plan))
+        .where(
+            and_(
+                Subscription.user_id == user_id,
+                Subscription.valid_until >= now,
+            )
+        )
+        .order_by(Subscription.valid_until.desc())
+        .limit(1)
+    )
+
+
+async def find_vehicle_overlapping_reservation(
+    db: AsyncSession,
+    vehicle_id: int,
+    start: datetime,
+    end: datetime,
+    now: datetime,
+) -> Optional[Reservation]:
+    """Перевіряє, чи має автомобіль активне бронювання, що перетинається із заданим часом."""
+    return await db.scalar(
+        select(Reservation)
+        .options(selectinload(Reservation.parking_slot))
+        .where(
+            and_(
+                Reservation.vehicle_id == vehicle_id,
+                Reservation.status == "active",
+                Reservation.end_time > now,
+                Reservation.start_time < end,
+                Reservation.end_time > start,
+            )
+        )
+        .order_by(Reservation.end_time.desc())
+        .limit(1)
+    )
+
+
 @router.post(
     "/reservations/checkout",
     response_model=ReservationCheckoutResponse,
@@ -681,9 +779,75 @@ async def initiate_reservation_payment(
             detail="Час завершення бронювання не може бути в минулому",
         )
 
+    # Заборона бронювання тим самим автомобілем на час, що перетинається з активним бронюванням
+    conflict_res = await find_vehicle_overlapping_reservation(db, vehicle.id, start, end, now)
+    if conflict_res:
+        conflict_end_str = conflict_res.end_time.strftime("%d.%m.%Y %H:%M")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Автомобіль {vehicle.plate_number} уже має активне бронювання до "
+                f"{conflict_end_str} UTC. Нове бронювання можна оформити лише після завершення попереднього."
+            ),
+        )
+
+    slot_label = f"{slot.zone}{slot.number}"
+    active_sub = await get_active_user_subscription(db, current_user.id, now)
+
+    # Якщо є активний абонемент — бронювання оформлюється одразу без оплати
+    if active_sub:
+        invoice_id = f"res_sub_{current_user.id}_{slot.id}_{uuid.uuid4().hex[:8]}"
+        payment = Payment(
+            amount=0.0,
+            method="subscription",
+            status=PaymentStatus.COMPLETED,
+            invoice_id=invoice_id,
+        )
+        db.add(payment)
+        await db.flush()
+
+        reservation = Reservation(
+            user_id=current_user.id,
+            vehicle_id=vehicle.id,
+            parking_slot_id=slot.id,
+            tariff_id=tariff.id,
+            start_time=start,
+            end_time=end,
+            status="active",
+        )
+        slot.status = SlotStatus.RESERVED
+
+        db.add(reservation)
+        await db.commit()
+        await db.refresh(reservation)
+        await invalidate_slots_cache()
+
+        lot = await db.get(ParkingLot, slot.parking_lot_id)
+        lot_hint = f" ({lot.address})" if lot else ""
+        plan_name = active_sub.plan.name if active_sub.plan else "Абонемент"
+        await log_event(
+            "Reservation-Service",
+            "RESERVATION_CREATED",
+            f"Оформлено безкоштовне бронювання #{reservation.id} за абонементом «{plan_name}»: "
+            f"авто {vehicle.plate_number}, місце {slot_label}{lot_hint}, на {data.duration_hours} год",
+            parking_lot_id=slot.parking_lot_id,
+            user_id=current_user.id,
+        )
+
+        return ReservationCheckoutResponse(
+            payment_id=payment.id,
+            invoice_id=invoice_id,
+            slot_label=slot_label,
+            tariff_name=tariff.name,
+            duration_hours=data.duration_hours,
+            amount=0.0,
+            status="completed",
+            checkout_url=None,
+        )
+
+    # Якщо активного абонемента немає — формуємо рахунок на оплату
     amount = round(tariff.price_per_hour * data.duration_hours, 2)
     invoice_id = f"res_{current_user.id}_{slot.id}_{uuid.uuid4().hex[:8]}"
-    slot_label = f"{slot.zone}{slot.number}"
 
     payment = Payment(
         amount=amount,
