@@ -248,7 +248,14 @@ async def simulate_qr_entry(
 
     reservation_id = int(parts[2])
     reservation = await db.get(Reservation, reservation_id)
-    if not reservation or reservation.status != "active" or reservation.end_time < now:
+    end_time = (
+        reservation.end_time
+        if reservation and reservation.end_time.tzinfo
+        else reservation.end_time.replace(tzinfo=timezone.utc)
+        if reservation
+        else None
+    )
+    if not reservation or reservation.status != "active" or end_time < now:
         await log_event(
             "Gate-Entry-01",
             "EXPIRED_OR_INVALID_QR_RESERVATION",

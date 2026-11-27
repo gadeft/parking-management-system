@@ -1022,6 +1022,12 @@ async def find_session_reservation(
     return reservation
 
 
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 async def calculate_session_billing(
     db: AsyncSession,
     session: ParkingSession,
@@ -1031,28 +1037,15 @@ async def calculate_session_billing(
     Розраховує суму до сплати за сесію з урахуванням оплаченого бронювання.
     Повертає (amount_due, billable_hours, matched_reservation).
     """
-    end_ref = session.exit_time or ref_time or datetime.now(timezone.utc)
+    end_ref = _ensure_utc(session.exit_time) or _ensure_utc(ref_time) or datetime.now(timezone.utc)
+    entry_dt = _ensure_utc(session.entry_time)
     hourly_rate = session.tariff.price_per_hour if session.tariff else 40.0
     reservation = await find_session_reservation(db, session)
 
     if reservation:
-        res_start = (
-            reservation.start_time
-            if reservation.start_time.tzinfo
-            else reservation.start_time.replace(tzinfo=timezone.utc)
-        )
-        res_end = (
-            reservation.end_time
-            if reservation.end_time.tzinfo
-            else reservation.end_time.replace(tzinfo=timezone.utc)
-        )
-        entry_dt = (
-            session.entry_time
-            if session.entry_time.tzinfo
-            else session.entry_time.replace(tzinfo=timezone.utc)
-        )
+        res_start = _ensure_utc(reservation.start_time)
+        res_end = _ensure_utc(reservation.end_time)
 
-        # Допускаємо до 15 хв раннього заїзду без доплати; час після res_end тарифікується погодинно
         overstay_after_sec = max((end_ref - res_end).total_seconds(), 0)
         early_before_sec = max((res_start - entry_dt).total_seconds() - 900, 0)
         extra_sec = overstay_after_sec + early_before_sec
@@ -1063,7 +1056,7 @@ async def calculate_session_billing(
         extra_hours = max(1, math.ceil(extra_sec / 3600))
         return round(extra_hours * hourly_rate, 2), extra_hours, reservation
 
-    duration_sec = max((end_ref - session.entry_time).total_seconds(), 60)
+    duration_sec = max((end_ref - entry_dt).total_seconds(), 60)
     billable_hours = max(1, math.ceil(duration_sec / 3600))
     return round(billable_hours * hourly_rate, 2), billable_hours, None
 

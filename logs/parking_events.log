@@ -1,0 +1,28 @@
+2026-11-25 14:10:56,119 | INFO | [Auth-Service] USER_REGISTERED | user=2 | Зареєстровано нового водія: Ісай Дмитро (driver@parking.ua)
+2026-11-25 14:10:56,489 | INFO | [Auth-Service] USER_LOGIN | user=1 | Вхід у систему: Коваленко Олександр (Адміністратор)
+2026-11-25 14:10:56,503 | INFO | [Driver-Portal] VEHICLE_ADDED | user=2 | Водій Ісай Дмитро додав авто AA4589KB (Volkswagen Passat B8)
+2026-11-25 14:10:56,565 | INFO | [Payment-Gateway] RESERVATION_CHECKOUT_CREATED | lot=1 | user=2 | Сформовано рахунок res_2_1_35cf6bb6 на бронювання місця A1 (80.00 грн) для AA4589KB
+2026-11-25 14:10:56,591 | INFO | [Reservation-Service] RESERVATION_CREATED | lot=1 | user=2 | Оплачено та оформлено бронювання #1: авто AA4589KB, місце A1 (м. Київ, вул. Політехнічна, 14), на 2 год (тариф «Стандартний денний»)
+2026-11-25 14:10:56,593 | INFO | [Payment-Gateway] PAYMENT_COMPLETED | lot=1 | user=2 | Підтверджено оплату 80.00 грн (метод: google_pay, рахунок: res_2_1_35cf6bb6)
+2026-11-25 14:10:58,077 | INFO | [Auth-Service] USER_LOGIN | user=1 | Вхід у систему: Коваленко Олександр (Адміністратор)
+2026-11-25 14:10:58,099 | INFO | [ANPR-Entry-01] PLATE_SCANNED | lot=1 | Розпізнано номерний знак на в'їзді [Паркінг #1]: BC1122CX
+2026-11-25 14:10:58,106 | INFO | [Gate-Entry-01] GUEST_VEHICLE_CREATED | lot=1 | Зафіксовано гостьовий в'їзд [Паркінг #1] для незареєстрованого авто BC1122CX
+2026-11-25 14:10:58,122 | INFO | [Barrier-Entry-01] BARRIER_OPENED | lot=1 | Шлагбаум відкрито [Паркінг #1] для BC1122CX (гостьовий режим, оплата на виїзді). Місце A1, тариф «Стандартний денний»
+2026-11-25 14:10:58,125 | INFO | [ANPR-Exit-01] PLATE_SCANNED | lot=1 | Розпізнано номерний знак на виїзді: BC1122CX
+2026-11-26 19:10:39,358 | INFO | [Auth-Service] USER_REGISTERED | user=2 | Зареєстровано нового водія: Ісай Дмитро (driver@parking.ua)
+2026-11-26 19:10:39,822 | INFO | [Auth-Service] USER_LOGIN | user=1 | Вхід у систему: Коваленко Олександр (Адміністратор)
+2026-11-26 19:10:39,842 | INFO | [Driver-Portal] VEHICLE_ADDED | user=2 | Водій Ісай Дмитро додав авто AA4589KB (Volkswagen Passat B8)
+2026-11-26 19:10:39,899 | INFO | [Payment-Gateway] RESERVATION_CHECKOUT_CREATED | lot=1 | user=2 | Сформовано рахунок res_2_1_2df753a2 на бронювання місця A1 (80.00 грн) для AA4589KB
+2026-11-26 19:10:39,942 | INFO | [Reservation-Service] RESERVATION_CREATED | lot=1 | user=2 | Оплачено та оформлено бронювання #1: авто AA4589KB, місце A1 (м. Київ, вул. Політехнічна, 14), на 2 год (тариф «Стандартний денний»)
+2026-11-26 19:10:39,945 | INFO | [Payment-Gateway] PAYMENT_COMPLETED | lot=1 | user=2 | Підтверджено оплату 80.00 грн (метод: google_pay, рахунок: res_2_1_2df753a2)
+2026-11-26 19:10:40,009 | INFO | [Gate-Entry-01] QR_VERIFIED_BARRIER_OPENED | lot=1 | user=2 | Підтверджено QR-код #1. Відкрито шлагбаум для AA4589KB -> A1
+2026-11-26 19:10:40,017 | INFO | [ANPR-Exit-01] PLATE_SCANNED | lot=1 | Розпізнано номерний знак на виїзді: AA4589KB
+2026-11-26 19:10:40,055 | INFO | [Barrier-Exit-01] BARRIER_OPENED | lot=1 | user=2 | Виїзд дозволено за оплаченим бронюванням #1: AA4589KB
+2026-11-26 19:10:40,997 | INFO | [Auth-Service] USER_LOGIN | user=1 | Вхід у систему: Коваленко Олександр (Адміністратор)
+2026-11-26 19:10:41,012 | INFO | [ANPR-Entry-01] PLATE_SCANNED | lot=1 | Розпізнано номерний знак на в'їзді [Паркінг #1]: BC1122CX
+2026-11-26 19:10:41,018 | INFO | [Gate-Entry-01] GUEST_VEHICLE_CREATED | lot=1 | Зафіксовано гостьовий в'їзд [Паркінг #1] для незареєстрованого авто BC1122CX
+2026-11-26 19:10:41,050 | INFO | [Barrier-Entry-01] BARRIER_OPENED | lot=1 | Шлагбаум відкрито [Паркінг #1] для BC1122CX (гостьовий режим, оплата на виїзді). Місце A1, тариф «Стандартний денний»
+2026-11-26 19:10:41,061 | INFO | [ANPR-Exit-01] PLATE_SCANNED | lot=1 | Розпізнано номерний знак на виїзді: BC1122CX
+2026-11-26 19:10:41,082 | ERROR | [Barrier-Exit-01] EXIT_BLOCKED_UNPAID | lot=1 | Виїзд заблоковано для BC1122CX: очікується оплата 40.00 грн (тариф «Стандартний денний»)
+2026-11-26 19:10:41,109 | INFO | [POS-Terminal-Exit-01] TERMINAL_PAYMENT_BARRIER_OPENED | lot=1 | Оплачено 40.00 грн на терміналі виїзду для BC1122CX. Шлагбаум відкрито.
+2026-11-26 19:10:41,116 | ERROR | [ANPR-Camera-02] DEVICE_OFFLINE | lot=1 | user=1 | Втрачено зв'язок із пристроєм ANPR-Camera-02. Потрібна технічна перевірка!

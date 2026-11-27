@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import IntEnum
 from typing import List, Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, func, Boolean
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, func, Boolean, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -24,6 +24,27 @@ class PaymentStatus(IntEnum):
 class UserRole(IntEnum):
     DRIVER = 0          # Водій
     ADMIN = 1           # Адміністратор
+
+
+class TZDateTime(TypeDecorator):
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect):
+        if value is not None:
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            else:
+                value = value.astimezone(timezone.utc)
+            # Для SQLite зберігаємо як naive UTC, щоб уникнути проблем із порівнянням рядків
+            if dialect.name == "sqlite":
+                return value.replace(tzinfo=None)
+        return value
+
+    def process_result_value(self, value: datetime | None, dialect):
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 class User(Base):
