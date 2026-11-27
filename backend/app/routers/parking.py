@@ -1043,17 +1043,13 @@ async def calculate_session_billing(
     reservation = await find_session_reservation(db, session)
 
     if reservation:
-        res_start = _ensure_utc(reservation.start_time)
         res_end = _ensure_utc(reservation.end_time)
-
         overstay_after_sec = max((end_ref - res_end).total_seconds(), 0)
-        early_before_sec = max((res_start - entry_dt).total_seconds() - 900, 0)
-        extra_sec = overstay_after_sec + early_before_sec
 
-        if extra_sec <= 0:
+        if overstay_after_sec <= 0:
             return 0.0, 0, reservation
 
-        extra_hours = max(1, math.ceil(extra_sec / 3600))
+        extra_hours = max(1, math.ceil(overstay_after_sec / 3600))
         return round(extra_hours * hourly_rate, 2), extra_hours, reservation
 
     duration_sec = max((end_ref - entry_dt).total_seconds(), 60)
